@@ -1,0 +1,87 @@
+# Copyright 2026 andylokandy
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[workspace]
+members = [
+  "baggage",
+  "examples",
+  "observe",
+  "observe-log",
+  "observe-macros",
+  "observe-otel",
+  "observe-snapshot",
+  "observe-tracing",
+  "xtask",
+]
+resolver = "3"
+
+[workspace.package]
+categories = ["development-tools::debugging"]
+edition = "2024"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/andylokandy/observe"
+rust-version = "1.91.0"
+
+[workspace.dependencies]
+# Workspace dependencies
+baggage = { version = "0.1.0", path = "baggage" }
+observe = { version = "0.1.0", path = "observe" }
+observe-log = { version = "0.1.0", path = "observe-log" }
+observe-macros = { version = "0.1.0", path = "observe-macros" }
+observe-otel = { version = "0.1.0", path = "observe-otel" }
+observe-snapshot = { version = "0.1.0", path = "observe-snapshot" }
+observe-tracing = { version = "0.1.0", path = "observe-tracing" }
+
+# Crates.io dependencies
+arc-swap = { version = "1.9.5" }
+cargo_metadata = { version = "0.23.1" }
+clap = { version = "4.6.0", features = ["derive"] }
+erased-serde = { version = "0.4.12", default-features = false, features = [
+  "std",
+] }
+flate2 = { version = "1.1.10", default-features = false, features = [
+  "rust_backend",
+] }
+httpdate = { version = "1.0.4" }
+log = { version = "0.4.35", default-features = false }
+pin-project-lite = { version = "0.2.19" }
+prost = { version = "0.14.1", default-features = false, features = [
+  "derive",
+  "std",
+] }
+reqwest = { version = "0.13.4", default-features = false }
+serde = { version = "1.0.229", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+tokio = { version = "1.53.3", default-features = false }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-core = { version = "0.1.36", default-features = false, features = [
+  "std",
+] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = [
+  "registry",
+  "std",
+] }
+which = { version = "8.0.0" }
+
+[workspace.lints.rust]
+unknown_lints = "deny"
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+allow_attributes = "deny"
+dbg_macro = "deny"
+missing_safety_doc = "deny"

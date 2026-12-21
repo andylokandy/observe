@@ -1,0 +1,65 @@
+# Copyright 2026 andylokandy
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[package]
+name = "examples"
+publish = false
+
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flate2 = { workspace = true }
+log = { workspace = true, features = ["kv", "std"] }
+observe = { workspace = true }
+observe-log = { workspace = true }
+observe-otel = { workspace = true }
+observe-snapshot = { workspace = true }
+observe-tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tracing = { workspace = true }
+
+[[example]]
+name = "basic_terminal"
+path = "src/basic_terminal.rs"
+
+[[example]]
+name = "async_context_and_baggage"
+path = "src/async_context_and_baggage.rs"
+
+[[example]]
+name = "sanitize_and_retain"
+path = "src/sanitize_and_retain.rs"
+
+[[example]]
+name = "otlp_collector"
+path = "src/otlp_collector.rs"
+
+[[example]]
+name = "log_bridge"
+path = "src/log_bridge.rs"
+
+[[example]]
+name = "tracing_bridge"
+path = "src/tracing_bridge.rs"
+
+[[example]]
+name = "periodic_snapshot"
+path = "src/periodic_snapshot.rs"
+
+[lints]
+workspace = true
