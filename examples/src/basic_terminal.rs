@@ -12,82 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Basic structured discrete event emission with a user-defined severity filter wrapper and
-//! [`TerminalSink`].
-//!
-//! Run with:
-//! ```shell
-//! cargo run --example basic_terminal
-//! ```
-
 use std::time::Instant;
 
-use observe::Baggage;
 use observe::Emitter;
-use observe::Event;
 use observe::Level;
-use observe::Sink;
 use observe::TerminalSink;
-use observe::attach_baggage;
+use serde::Serialize;
 
-/// Minimal user-defined severity filter wrapping any [`Sink`].
-struct MinLevel<S> {
-    max_level: Level,
-    inner: S,
+#[derive(Serialize)]
+struct Stats {
+    rows: u64,
+    read_bytes: u64,
 }
-
-impl<S: Sink> Sink for MinLevel<S> {
-    fn emit(&self, event: &Event<'_>) {
-        if event.level <= self.max_level {
-            self.inner.emit(event);
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ItemSku(&'static str);
 
 fn main() {
-    let sink = MinLevel {
-        max_level: Level::Info,
-        inner: TerminalSink::from_env(),
-    };
-    let emitter = Emitter::new(sink)
-        .with_resource("service", "checkout")
-        .with_resource("instance_id", "checkout-0")
-        .with_resource("region", "us-east-1")
-        .with_resource("version", env!("CARGO_PKG_VERSION"));
+    let terminal = TerminalSink::new().show_resource(true);
+    let emitter = Emitter::builder()
+        .resource("service", "query")
+        .resource("instance_id", "api-0")
+        .events(terminal.clone())
+        .logs(Level::Warn, terminal)
+        .build();
 
-    let _em_guard = emitter.attach();
-    let _req_guard = attach_baggage(
-        Baggage::new()
-            .with("request_id", "req-0194")
-            .with("tenant_id", "acme"),
-    );
-
-    let started = Instant::now();
-    let sku = ItemSku("SKU-42");
-    let id = "ord-901";
-    let remaining = 2u64;
-
-    // Raw string `r"/orders/{id}"` keeps literal braces; regular string `"{sku:?}"` interpolates.
-    observe::info!(
-        "order.started",
-        route = r"/orders/{id}",
-        order_id = id,
-        items = 3u64,
-        sku = "{sku:?}",
-    );
-    observe::debug!("order.pricing_rule", discount_pct = 15u8);
-    observe::warn!(
-        "inventory.low_stock",
-        inventory.sku = sku.0,
-        inventory.remaining = remaining,
-        message = "inventory below safety threshold ({remaining} left)",
-    );
-    observe::info!(
-        "order.finished",
-        status = "confirmed",
-        duration_s = started.elapsed().as_secs_f64(),
-    );
+    let query = emitter
+        .context()
+        .with("tenant_id", "acme")
+        .with("query_id", "q42")
+        .child("root");
+    query.run(|| {
+        let started = Instant::now();
+        observe::event!("query.started", route = "/queries/{id}");
+        observe::debug!("query.plan", plan = format!("scan {}", 7));
+        observe::warn!("storage.retry", attempt = 1);
+        let stats = Stats {
+            rows: 1024,
+            read_bytes: 8192,
+        };
+        observe::event!(
+            "query.finished",
+            outcome = "ok",
+            duration_s = started.elapsed().as_secs_f64(),
+            stats,
+        );
+    });
 }

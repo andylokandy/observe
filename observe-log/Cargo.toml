@@ -13,7 +13,7 @@
 # limitations under the License.
 
 [package]
-description = "Standard log crate bridge forwarding dependency log records into observe with automatic Baggage correlation."
+description = "Standard log crate bridge forwarding dependency log records into observe with scoped context."
 keywords = ["observability", "logging", "log", "observe", "telemetry"]
 name = "observe-log"
 version = "0.1.0"
@@ -26,7 +26,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-log = { workspace = true, features = ["kv", "std"] }
+log = { workspace = true, features = ["kv_serde"] }
 observe = { workspace = true }
 
 [lints]

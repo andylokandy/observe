@@ -13,7 +13,7 @@
 # limitations under the License.
 
 [package]
-description = "Tracing subscriber layer forwarding tracing events into observe with automatic Baggage correlation."
+description = "Tracing subscriber layer forwarding tracing events into observe with scoped context."
 keywords = ["observability", "tracing", "logging", "observe", "telemetry"]
 name = "observe-tracing"
 version = "0.1.0"
@@ -27,6 +27,7 @@ rust-version.workspace = true
 
 [dependencies]
 observe = { workspace = true }
+serde_json = { workspace = true }
 tracing-core = { workspace = true }
 tracing-subscriber = { workspace = true }
 

@@ -12,28 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Input adapter bridging `tracing` events (and optional enclosing span fields) from third-party
-//! Rust async crates (`hyper`, `reqwest`, `tonic`, `tower`, `sqlx`, etc.) into the active
-//! [`observe::Emitter`] with automatic [`observe::Baggage`] correlation.
-//!
-//! Uses `tracing_subscriber` per-layer filtering ([`TracingBridge::layer`] /
-//! [`TracingBridge::install`]) so verbose third-party `debug!`/`trace!` streams short-circuit at
-//! the callsite via `max_level_hint()` and `Interest::never()` while keeping sibling layers on the
-//! same subscriber stack completely undisturbed.
-
-use std::cell::Cell;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::fmt::Write as _;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use observe::Emitter;
-use observe::Event;
+use observe::Context;
+use observe::Fields;
 use observe::Level;
-use observe::Resource;
-use observe::Scope;
-use observe::Timestamp;
 use observe::Value;
+use serde_json::Value as JsonValue;
 use tracing_core::Dispatch;
 use tracing_core::Interest;
 use tracing_core::Metadata;
@@ -44,52 +33,11 @@ use tracing_core::field::Visit;
 use tracing_core::span;
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::LevelFilter;
-use tracing_subscriber::layer::Context;
+use tracing_subscriber::layer;
 use tracing_subscriber::layer::Filter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::registry::LookupSpan;
 
-const STACK_FIELDS: usize = 16;
-
-thread_local! {
-    static IN_TRACING_BRIDGE: Cell<bool> = const { Cell::new(false) };
-}
-
-struct ReentrancyGuard;
-
-impl ReentrancyGuard {
-    fn try_enter() -> Option<Self> {
-        let entered = IN_TRACING_BRIDGE
-            .try_with(|flag| {
-                if flag.get() {
-                    false
-                } else {
-                    flag.set(true);
-                    true
-                }
-            })
-            .unwrap_or(false);
-        if entered { Some(Self) } else { None }
-    }
-}
-
-impl Drop for ReentrancyGuard {
-    fn drop(&mut self) {
-        let _ = IN_TRACING_BRIDGE.try_with(|flag| flag.set(false));
-    }
-}
-
-/// Configuration builder for forwarding third-party `tracing` events into the active
-/// [`observe::Emitter`].
-///
-/// - Defaults its severity ceiling to [`Level::Info`] so verbose third-party `debug!`/`trace!`
-///   callsites (such as `hyper`/`h2`/`rustls`) short-circuit statically at the callsite.
-/// - Captures enclosing `tracing` span fields by default (`with_span_fields(true)`) so context
-///   attached to spans by `axum`, `tower-http`, `tonic`, or `sqlx` is preserved on forwarded events
-///   without creating stateful Observe spans.
-/// - Uses per-layer filtering (`Layer::with_filter`) so sibling layers on the same
-///   `tracing_subscriber::Registry` continue receiving all spans and events undisturbed, and
-///   dynamic [`observe::Emitter::noop`] suppression never poisons callsites.
 #[derive(Debug, Clone, Copy)]
 pub struct TracingBridge {
     max_level: Level,
@@ -103,8 +51,6 @@ impl Default for TracingBridge {
 }
 
 impl TracingBridge {
-    /// Creates a [`TracingBridge`] with default ceiling [`Level::Info`] and span field capture
-    /// enabled.
     pub const fn new() -> Self {
         Self {
             max_level: Level::Info,
@@ -112,451 +58,48 @@ impl TracingBridge {
         }
     }
 
-    /// Configures the maximum [`Level`] accepted by this bridge (defaults to [`Level::Info`]).
     pub const fn with_max_level(mut self, level: Level) -> Self {
         self.max_level = level;
         self
     }
 
-    /// Controls whether fields recorded on enclosing `tracing` spans are copied into forwarded
-    /// [`observe::Event`] bodies (defaults to `true`).
-    ///
-    /// Setting `false` disables span tracking with `Interest::never()`, avoiding span storage
-    /// overhead when only standalone `tracing` events are needed.
     pub const fn with_span_fields(mut self, capture: bool) -> Self {
         self.capture_span_fields = capture;
         self
     }
 
-    /// Builds a per-layer-filtered [`tracing_subscriber::Layer`] for composing onto a
-    /// [`tracing_subscriber::Registry`] alongside other layers.
     pub fn layer<S>(self) -> impl Layer<S>
     where
         S: Subscriber + for<'a> LookupSpan<'a> + 'static,
     {
-        static NEXT_LAYER_ID: AtomicU64 = AtomicU64::new(1);
-
-        let filter = BridgeFilter {
-            max_level: self.max_level,
-            capture_span_fields: self.capture_span_fields,
-        };
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         BridgeLayer {
-            layer_id: NEXT_LAYER_ID.fetch_add(1, Ordering::Relaxed),
-            max_level: self.max_level,
-            capture_span_fields: self.capture_span_fields,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            config: self,
         }
-        .with_filter(filter)
+        .with_filter(self)
     }
 
-    /// Installs this bridge as the process-wide `tracing` subscriber without touching the global
-    /// `log` logger (allowing side-by-side use with `observe-log::LogBridge` even if Cargo feature
-    /// unification enables `tracing-subscriber/tracing-log`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SetGlobalDefaultError`] if a global `tracing` subscriber has already been
-    /// installed.
     pub fn install(self) -> Result<(), SetGlobalDefaultError> {
         let subscriber = tracing_subscriber::registry().with(self.layer());
         tracing_core::dispatcher::set_global_default(Dispatch::new(subscriber))
     }
-}
 
-enum SpanVal {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-    String(String),
-}
-
-struct SpanFields {
-    owner_layer_id: u64,
-    fields: Vec<(&'static str, SpanVal)>,
-}
-
-impl SpanFields {
-    fn with_capacity(owner_layer_id: u64, cap: usize) -> Self {
-        Self {
-            owner_layer_id,
-            fields: Vec::with_capacity(cap),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.fields.is_empty()
-    }
-
-    fn upsert(&mut self, key: &'static str, value: SpanVal) {
-        if let Some(existing) = self.fields.iter_mut().find(|(k, _)| *k == key) {
-            existing.1 = value;
-        } else {
-            self.fields.push((key, value));
-        }
+    fn accepts(&self, meta: &Metadata<'_>) -> bool {
+        map_level(*meta.level()) <= self.max_level && (self.capture_span_fields || !meta.is_span())
     }
 }
 
-struct SpanVisitor<'a> {
-    target: &'a mut SpanFields,
-}
-
-impl Visit for SpanVisitor<'_> {
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        let v = if value.is_finite() {
-            SpanVal::Float(value)
-        } else {
-            SpanVal::Null
-        };
-        self.target.upsert(field.name(), v);
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.target.upsert(field.name(), SpanVal::Int(value));
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.target.upsert(field.name(), SpanVal::Uint(value));
-    }
-
-    fn record_i128(&mut self, field: &Field, value: i128) {
-        let v = if let Ok(i) = i64::try_from(value) {
-            SpanVal::Int(i)
-        } else if let Ok(u) = u64::try_from(value) {
-            SpanVal::Uint(u)
-        } else {
-            SpanVal::String(value.to_string())
-        };
-        self.target.upsert(field.name(), v);
-    }
-
-    fn record_u128(&mut self, field: &Field, value: u128) {
-        let v = match u64::try_from(value) {
-            Ok(u) => SpanVal::Uint(u),
-            Err(_) => SpanVal::String(value.to_string()),
-        };
-        self.target.upsert(field.name(), v);
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.target.upsert(field.name(), SpanVal::Bool(value));
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.target
-            .upsert(field.name(), SpanVal::String(value.to_owned()));
-    }
-
-    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.target
-            .upsert(field.name(), SpanVal::String(value.to_string()));
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.target
-            .upsert(field.name(), SpanVal::String(format!("{value:?}")));
-    }
-}
-
-/// Contiguous stack-first text arena storing copied tracing field strings as `(start, end)` byte
-/// ranges so typical events incur zero heap allocations.
-struct TextArena {
-    buf: [u8; 256],
-    len: usize,
-    heap: String,
-}
-
-impl TextArena {
-    const fn new() -> Self {
-        Self {
-            buf: [0u8; 256],
-            len: 0,
-            heap: String::new(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        if self.heap.is_empty() {
-            self.len
-        } else {
-            self.heap.len()
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        if self.heap.is_empty() {
-            std::str::from_utf8(&self.buf[..self.len]).expect("TextArena only stores valid UTF-8")
-        } else {
-            self.heap.as_str()
-        }
-    }
-
-    fn push_str(&mut self, s: &str) -> (usize, usize) {
-        let start = self.len();
-        let _ = self.write_str(s);
-        (start, self.len())
-    }
-
-    fn push_fmt(&mut self, args: fmt::Arguments<'_>) -> (usize, usize) {
-        let start = self.len();
-        let _ = fmt::write(self, args);
-        (start, self.len())
-    }
-}
-
-impl fmt::Write for TextArena {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self.heap.is_empty() {
-            let bytes = s.as_bytes();
-            if self.len + bytes.len() <= self.buf.len() {
-                self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-                self.len += bytes.len();
-                return Ok(());
-            }
-            self.heap.reserve(self.len + bytes.len());
-            let prefix = std::str::from_utf8(&self.buf[..self.len])
-                .expect("TextArena only stores valid UTF-8");
-            self.heap.push_str(prefix);
-        }
-        self.heap.push_str(s);
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy)]
-enum FieldVal {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-    Text(usize, usize),
-}
-
-impl FieldVal {
-    fn resolve(self, arena: &TextArena) -> Value<'_> {
-        match self {
-            Self::Null => Value::Null,
-            Self::Bool(b) => Value::Bool(b),
-            Self::Int(i) => Value::Int(i),
-            Self::Uint(u) => Value::Uint(u),
-            Self::Float(f) => Value::Float(f),
-            Self::Text(start, end) => Value::Str(&arena.as_str()[start..end]),
-        }
-    }
-}
-
-struct EventCollector {
-    stack: [(&'static str, FieldVal); STACK_FIELDS],
-    stack_len: usize,
-    heap: Vec<(&'static str, FieldVal)>,
-    arena: TextArena,
-}
-
-impl EventCollector {
-    const fn new() -> Self {
-        Self {
-            stack: [("", FieldVal::Null); STACK_FIELDS],
-            stack_len: 0,
-            heap: Vec::new(),
-            arena: TextArena::new(),
-        }
-    }
-
-    fn entries(&self) -> &[(&'static str, FieldVal)] {
-        if self.heap.is_empty() {
-            &self.stack[..self.stack_len]
-        } else {
-            &self.heap
-        }
-    }
-
-    fn contains_key(&self, key: &str) -> bool {
-        self.entries().iter().any(|&(k, _)| k == key)
-    }
-
-    fn upsert(&mut self, key: &'static str, val: FieldVal) {
-        if self.heap.is_empty() {
-            if let Some(pos) = self.stack[..self.stack_len]
-                .iter()
-                .position(|&(k, _)| k == key)
-            {
-                self.stack[pos].1 = val;
-                return;
-            }
-            if self.stack_len < STACK_FIELDS {
-                self.stack[self.stack_len] = (key, val);
-                self.stack_len += 1;
-                return;
-            }
-            self.heap.reserve(STACK_FIELDS * 2);
-            self.heap.extend_from_slice(&self.stack[..self.stack_len]);
-        } else if let Some(pos) = self.heap.iter().position(|&(k, _)| k == key) {
-            self.heap[pos].1 = val;
-            return;
-        }
-        self.heap.push((key, val));
-    }
-
-    fn upsert_span_val(&mut self, key: &'static str, val: &SpanVal) {
-        let mapped = match val {
-            SpanVal::Null => FieldVal::Null,
-            SpanVal::Bool(b) => FieldVal::Bool(*b),
-            SpanVal::Int(i) => FieldVal::Int(*i),
-            SpanVal::Uint(u) => FieldVal::Uint(*u),
-            SpanVal::Float(f) => FieldVal::Float(*f),
-            SpanVal::String(s) => {
-                let (a, b) = self.arena.push_str(s.as_str());
-                FieldVal::Text(a, b)
-            }
-        };
-        self.upsert(key, mapped);
-    }
-}
-
-impl Visit for EventCollector {
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        let v = if value.is_finite() {
-            FieldVal::Float(value)
-        } else {
-            FieldVal::Null
-        };
-        self.upsert(field.name(), v);
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.upsert(field.name(), FieldVal::Int(value));
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.upsert(field.name(), FieldVal::Uint(value));
-    }
-
-    fn record_i128(&mut self, field: &Field, value: i128) {
-        let v = if let Ok(i) = i64::try_from(value) {
-            FieldVal::Int(i)
-        } else if let Ok(u) = u64::try_from(value) {
-            FieldVal::Uint(u)
-        } else {
-            let (a, b) = self.arena.push_fmt(format_args!("{value}"));
-            FieldVal::Text(a, b)
-        };
-        self.upsert(field.name(), v);
-    }
-
-    fn record_u128(&mut self, field: &Field, value: u128) {
-        let v = match u64::try_from(value) {
-            Ok(u) => FieldVal::Uint(u),
-            Err(_) => {
-                let (a, b) = self.arena.push_fmt(format_args!("{value}"));
-                FieldVal::Text(a, b)
-            }
-        };
-        self.upsert(field.name(), v);
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.upsert(field.name(), FieldVal::Bool(value));
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        let (a, b) = self.arena.push_str(value);
-        self.upsert(field.name(), FieldVal::Text(a, b));
-    }
-
-    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        let (a, b) = self.arena.push_fmt(format_args!("{value}"));
-        self.upsert(field.name(), FieldVal::Text(a, b));
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        let (a, b) = self.arena.push_fmt(format_args!("{value:?}"));
-        self.upsert(field.name(), FieldVal::Text(a, b));
-    }
-}
-
-#[derive(Default)]
-struct KeyCollectVisitor {
-    keys: Vec<&'static str>,
-}
-
-impl Visit for KeyCollectVisitor {
-    fn record_f64(&mut self, field: &Field, _value: f64) {
-        self.keys.push(field.name());
-    }
-
-    fn record_i64(&mut self, field: &Field, _value: i64) {
-        self.keys.push(field.name());
-    }
-
-    fn record_u64(&mut self, field: &Field, _value: u64) {
-        self.keys.push(field.name());
-    }
-
-    fn record_i128(&mut self, field: &Field, _value: i128) {
-        self.keys.push(field.name());
-    }
-
-    fn record_u128(&mut self, field: &Field, _value: u128) {
-        self.keys.push(field.name());
-    }
-
-    fn record_bool(&mut self, field: &Field, _value: bool) {
-        self.keys.push(field.name());
-    }
-
-    fn record_str(&mut self, field: &Field, _value: &str) {
-        self.keys.push(field.name());
-    }
-
-    fn record_error(&mut self, field: &Field, _value: &(dyn std::error::Error + 'static)) {
-        self.keys.push(field.name());
-    }
-
-    fn record_debug(&mut self, field: &Field, _value: &dyn fmt::Debug) {
-        self.keys.push(field.name());
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BridgeFilter {
-    max_level: Level,
-    capture_span_fields: bool,
-}
-
-impl<S> Filter<S> for BridgeFilter {
-    fn enabled(&self, meta: &Metadata<'_>, _cx: &Context<'_, S>) -> bool {
-        let level = map_level(*meta.level());
-        if level > self.max_level {
-            return false;
-        }
-        if meta.is_span() {
-            return self.capture_span_fields && !Emitter::current().is_noop();
-        }
-        let Some(_reentrancy) = ReentrancyGuard::try_enter() else {
-            return false;
-        };
-        !Emitter::current().is_noop()
+impl<S> Filter<S> for TracingBridge {
+    fn enabled(&self, meta: &Metadata<'_>, _ctx: &layer::Context<'_, S>) -> bool {
+        self.accepts(meta) && Context::current_if_enabled(Some(map_level(*meta.level()))).is_some()
     }
 
     fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
-        let level = map_level(*meta.level());
-        if level > self.max_level {
-            return Interest::never();
-        }
-        if meta.is_span() {
-            if self.capture_span_fields {
-                // Re-evaluate `Emitter::current().is_noop()` dynamically in `enabled()` so
-                // `Emitter::noop()` exporter worker tasks skip span field formatting and locking
-                // without permanently disabling callsites for active threads.
-                Interest::sometimes()
-            } else {
-                Interest::never()
-            }
-        } else {
-            // Re-evaluate dynamically in `enabled()` so `Emitter::noop()` never permanently
-            // poisons a callsite.
+        if self.accepts(meta) {
             Interest::sometimes()
+        } else {
+            Interest::never()
         }
     }
 
@@ -570,187 +113,179 @@ impl<S> Filter<S> for BridgeFilter {
     }
 }
 
+#[derive(Default)]
+struct Recorded(BTreeMap<&'static str, JsonValue>);
+
+impl Visit for Recorded {
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.0.insert(field.name(), value.into());
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.0.insert(field.name(), value.into());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.0.insert(field.name(), value.into());
+    }
+
+    fn record_i128(&mut self, field: &Field, value: i128) {
+        let value = serde_json::to_value(value).unwrap_or_else(|_| value.to_string().into());
+        self.0.insert(field.name(), value);
+    }
+
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        let value = serde_json::to_value(value).unwrap_or_else(|_| value.to_string().into());
+        self.0.insert(field.name(), value);
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.0.insert(field.name(), value.into());
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name(), value.into());
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.0.insert(field.name(), value.to_string().into());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.0.insert(field.name(), format!("{value:?}").into());
+    }
+}
+
+struct Keys(Vec<&'static str>);
+
+impl Visit for Keys {
+    fn record_debug(&mut self, field: &Field, _: &dyn fmt::Debug) {
+        self.0.push(field.name());
+    }
+}
+
+struct SpanFields {
+    owner: u64,
+    values: Recorded,
+}
+
 struct BridgeLayer {
-    layer_id: u64,
-    max_level: Level,
-    capture_span_fields: bool,
+    id: u64,
+    config: TracingBridge,
 }
 
 impl<S> Layer<S> for BridgeLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-        if !self.capture_span_fields
-            || map_level(*attrs.metadata().level()) > self.max_level
-            || Emitter::current().is_noop()
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: layer::Context<'_, S>) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        if !self.config.accepts(attrs.metadata())
+            || Context::current_if_enabled(Some(map_level(*attrs.metadata().level()))).is_none()
+            || span.extensions().get::<SpanFields>().is_some()
         {
             return;
         }
-        let Some(span) = ctx.span(id) else {
-            return;
-        };
-        if span.extensions().get::<SpanFields>().is_some() {
-            return;
-        }
-        // Record into local `SpanFields` BEFORE acquiring the span extensions lock so formatting
-        // callbacks that emit nested `tracing` events cannot deadlock against `on_event`.
-        let mut fields = SpanFields::with_capacity(self.layer_id, attrs.metadata().fields().len());
-        attrs.record(&mut SpanVisitor {
-            target: &mut fields,
-        });
-        let mut exts = span.extensions_mut();
-        if exts.get_mut::<SpanFields>().is_none() {
-            exts.insert(fields);
+        let mut values = Recorded::default();
+        attrs.record(&mut values);
+        let mut extensions = span.extensions_mut();
+        if extensions.get_mut::<SpanFields>().is_none() {
+            extensions.insert(SpanFields {
+                owner: self.id,
+                values,
+            });
         }
     }
 
-    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
-        if !self.capture_span_fields {
-            return;
-        }
+    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: layer::Context<'_, S>) {
         let Some(span) = ctx.span(id) else {
             return;
         };
-        if map_level(*span.metadata().level()) > self.max_level {
-            return;
-        }
-        if Emitter::current().is_noop() {
-            let has_owned_fields = span
+        if !self.config.accepts(span.metadata())
+            || span
                 .extensions()
                 .get::<SpanFields>()
-                .is_some_and(|existing| {
-                    existing.owner_layer_id == self.layer_id && !existing.is_empty()
-                });
-            if !has_owned_fields {
-                return;
-            }
-            let mut visitor = KeyCollectVisitor::default();
-            values.record(&mut visitor);
-            let invalidated = visitor.keys;
-            if invalidated.is_empty() {
-                return;
-            }
-            let mut exts = span.extensions_mut();
-            if let Some(fields) = exts.get_mut::<SpanFields>()
-                && fields.owner_layer_id == self.layer_id
-            {
-                fields.fields.retain(|(k, _)| !invalidated.contains(k));
-            }
-            return;
-        }
-        if span
-            .extensions()
-            .get::<SpanFields>()
-            .is_some_and(|existing| existing.owner_layer_id != self.layer_id)
+                .is_some_and(|fields| fields.owner != self.id)
         {
             return;
         }
-        // Capture recorded fields outside `extensions_mut()` so custom `Debug`/`Display`
-        // implementations emitting `tracing` events inside this span cannot deadlock.
-        let mut delta = SpanFields::with_capacity(self.layer_id, 0);
-        values.record(&mut SpanVisitor { target: &mut delta });
-        if delta.is_empty() {
-            return;
-        }
-        let mut exts = span.extensions_mut();
-        if let Some(fields) = exts.get_mut::<SpanFields>() {
-            if fields.owner_layer_id == self.layer_id {
-                for (k, v) in delta.fields {
-                    fields.upsert(k, v);
+        if Context::current_if_enabled(Some(map_level(*span.metadata().level()))).is_none() {
+            let mut keys = Keys(Vec::new());
+            values.record(&mut keys);
+            if let Some(fields) = span.extensions_mut().get_mut::<SpanFields>()
+                && fields.owner == self.id
+            {
+                for key in keys.0 {
+                    fields.values.0.remove(key);
                 }
             }
+            return;
+        }
+        let mut delta = Recorded::default();
+        values.record(&mut delta);
+        let mut extensions = span.extensions_mut();
+        if let Some(fields) = extensions.get_mut::<SpanFields>() {
+            if fields.owner == self.id {
+                fields.values.0.append(&mut delta.0);
+            }
         } else {
-            exts.insert(delta);
+            extensions.insert(SpanFields {
+                owner: self.id,
+                values: delta,
+            });
         }
     }
 
-    fn on_event(&self, event: &tracing_core::Event<'_>, ctx: Context<'_, S>) {
-        let Some(_reentrancy) = ReentrancyGuard::try_enter() else {
+    fn on_event(&self, event: &tracing_core::Event<'_>, ctx: layer::Context<'_, S>) {
+        let meta = event.metadata();
+        let level = map_level(*meta.level());
+        if level > self.config.max_level {
+            return;
+        }
+        let Some(context) = Context::current_if_enabled(Some(level)) else {
             return;
         };
-        let metadata = event.metadata();
-        let level = map_level(*metadata.level());
-        // Re-check the configured severity ceiling directly so nested events emitted while
-        // evaluating outer event arguments cannot bypass per-layer filter thread-local state.
-        if level > self.max_level {
-            return;
-        }
-        let emitter = Emitter::current();
-        if emitter.is_noop() {
-            return;
-        }
 
-        let mut collector = EventCollector::new();
-        if self.capture_span_fields
+        let mut values = Recorded::default();
+        if self.config.capture_span_fields
             && let Some(scope) = ctx.event_scope(event)
         {
             for span in scope.from_root() {
-                if map_level(*span.metadata().level()) > self.max_level {
+                if !self.config.accepts(span.metadata()) {
                     continue;
                 }
-                let exts = span.extensions();
-                if let Some(fields) = exts.get::<SpanFields>() {
-                    for &(k, ref v) in &fields.fields {
-                        if k != "message" {
-                            collector.upsert_span_val(k, v);
+                let extensions = span.extensions();
+                if let Some(fields) = extensions.get::<SpanFields>() {
+                    for (&key, value) in &fields.values.0 {
+                        if key != "message" {
+                            values.0.insert(key, value.clone());
                         }
                     }
                 }
             }
         }
-        event.record(&mut collector);
-
-        let callsite_info = if level <= Level::Warn && !collector.contains_key("callsite") {
-            metadata.file().zip(metadata.line())
-        } else {
-            None
+        event.record(&mut values);
+        if level <= Level::Warn
+            && let Some((file, line)) = meta.file().zip(meta.line())
+        {
+            values
+                .0
+                .entry("callsite")
+                .or_insert_with(|| serde_json::json!({ "file": file, "line": line }));
+        }
+        let body = values
+            .0
+            .iter()
+            .map(|(&k, v)| (k, v as Value<'_>))
+            .collect::<Vec<_>>();
+        let name = match raw_event_name(meta) {
+            "" => Cow::Borrowed("tracing.event"),
+            name if name.contains("::") => Cow::Owned(name.replace("::", ".")),
+            name => Cow::Borrowed(name),
         };
-        let callsite_fields = callsite_info.map(|(file, line)| {
-            [
-                ("file", Value::Str(file)),
-                ("line", Value::Uint(u64::from(line))),
-            ]
-        });
-
-        let raw_entries = collector.entries();
-        let total = raw_entries.len() + usize::from(callsite_fields.is_some());
-        let mut stack_body = [("", Value::Null); STACK_FIELDS + 1];
-        let mut heap_body = Vec::new();
-        let body: &[(&str, Value<'_>)] = if total <= stack_body.len() {
-            for (dst, &(k, v)) in stack_body.iter_mut().zip(raw_entries) {
-                *dst = (k, v.resolve(&collector.arena));
-            }
-            if let Some(ref cs) = callsite_fields {
-                stack_body[raw_entries.len()] = ("callsite", Value::Object(cs));
-            }
-            &stack_body[..total]
-        } else {
-            heap_body.reserve(total);
-            heap_body.extend(
-                raw_entries
-                    .iter()
-                    .map(|&(k, v)| (k, v.resolve(&collector.arena))),
-            );
-            if let Some(ref cs) = callsite_fields {
-                heap_body.push(("callsite", Value::Object(cs)));
-            }
-            &heap_body
-        };
-
-        let baggage = Scope::current_baggage();
-        let empty_resource = Resource::new();
-        with_normalized_target(raw_event_name(metadata), |name| {
-            let obs_event = Event {
-                ts: Timestamp::now(),
-                level,
-                name,
-                resource: &empty_resource,
-                baggage: &baggage,
-                body,
-            };
-            emitter.emit(&obs_event);
-        });
+        context.emit(&name, Some(level), Fields(&body));
     }
 }
 
@@ -778,42 +313,11 @@ fn is_generated_event_name(name: &str, meta: &Metadata<'_>) -> bool {
 
 fn raw_event_name<'a>(meta: &'a Metadata<'a>) -> &'a str {
     let name = meta.name();
-    // Standard `tracing` event macros synthesize `"event <file>:<line>"`; preserve explicit
-    // caller-assigned event names (including names like `"event received"`).
     if !name.is_empty() && !is_generated_event_name(name, meta) {
         name
     } else {
         meta.target()
     }
-}
-
-fn with_normalized_target<R>(target: &str, f: impl FnOnce(&str) -> R) -> R {
-    if target.is_empty() {
-        return f("tracing.event");
-    }
-    if !target.contains("::") {
-        return f(target);
-    }
-    if target.len() <= 128 {
-        let mut buf = [0u8; 128];
-        let mut out_len = 0usize;
-        let mut first = true;
-        for part in target.split("::") {
-            if !first {
-                buf[out_len] = b'.';
-                out_len += 1;
-            }
-            first = false;
-            let bytes = part.as_bytes();
-            buf[out_len..out_len + bytes.len()].copy_from_slice(bytes);
-            out_len += bytes.len();
-        }
-        let normalized =
-            std::str::from_utf8(&buf[..out_len]).expect("valid UTF-8 segments joined by '.'");
-        return f(normalized);
-    }
-    let normalized = target.replace("::", ".");
-    f(&normalized)
 }
 
 #[cfg(test)]
@@ -825,21 +329,15 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use observe::Baggage;
     use observe::Emitter;
     use observe::Event;
-    use observe::JsonValue;
     use observe::Level;
     use observe::MemorySink;
     use observe::Sink;
-    use observe::attach_baggage;
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::*;
 
-    // `tracing_core` maintains a process-wide callsite interest cache and dispatcher registry;
-    // serialize tests that install scoped subscribers so a `Debug`/unfiltered subscriber on
-    // another test thread does not disable standalone `Interest::never()` short-circuiting.
     static TRACING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
@@ -847,95 +345,92 @@ mod tests {
         let _tracing_lock = TRACING_TEST_LOCK
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (emitter, mem) = Emitter::in_memory();
-        let emitter = emitter.with_resource("service", "api");
-        let _em = emitter.attach();
-        let _bag = attach_baggage(Baggage::new().with("request_id", "req-tr-1"));
+        let mem = MemorySink::new();
+        let emitter = Emitter::builder()
+            .resource("service", "api")
+            .logs(Level::Debug, mem.clone())
+            .build();
+        emitter.context().with("request_id", "req-tr-1").run(|| {
+            let debug_evals = AtomicUsize::new(0);
+            let sub = tracing_subscriber::registry().with(TracingBridge::new().layer());
+            tracing::subscriber::with_default(sub, || {
+                let outer = tracing::info_span!(
+                    "http_request",
+                    method = "POST",
+                    path = "/v1/orders",
+                    status = tracing::field::Empty,
+                );
+                let _enter = outer.enter();
+                outer.record("status", 200u64);
+                tracing::info!(target: "hyper::client", upstream = "inventory", "upstream ok");
+                tracing::warn!(target: "sqlx::pool", waited_ms = 12u64, "slow acquire");
+                tracing::debug!(
+                    target: "hyper::client",
+                    evals = debug_evals.fetch_add(1, Ordering::Relaxed),
+                    "short-circuited at callsite"
+                );
+            });
 
-        let debug_evals = AtomicUsize::new(0);
-        let sub = tracing_subscriber::registry().with(TracingBridge::new().layer());
-        tracing::subscriber::with_default(sub, || {
-            let outer = tracing::info_span!(
-                "http_request",
-                method = "POST",
-                path = "/v1/orders",
-                status = tracing::field::Empty,
+            assert_eq!(debug_evals.load(Ordering::Relaxed), 0);
+
+            let events = mem.snapshot();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].name, "hyper.client");
+            assert_eq!(events[0].level, Some(Level::Info));
+            assert_eq!(events[0].resource.get("service"), Some("api"));
+            assert_eq!(events[0].context.get("request_id"), Some("req-tr-1"));
+            assert_eq!(
+                events[0].body.get("method").and_then(JsonValue::as_str),
+                Some("POST")
             );
-            let _enter = outer.enter();
-            outer.record("status", 200u64);
-            tracing::info!(target: "hyper::client", upstream = "inventory", "upstream ok");
-            tracing::warn!(target: "sqlx::pool", waited_ms = 12u64, "slow acquire");
-            tracing::debug!(
-                target: "hyper::client",
-                evals = debug_evals.fetch_add(1, Ordering::Relaxed),
-                "short-circuited at callsite"
+            assert_eq!(
+                events[0].body.get("path").and_then(JsonValue::as_str),
+                Some("/v1/orders")
+            );
+            assert_eq!(
+                events[0].body.get("status").and_then(JsonValue::as_u64),
+                Some(200)
+            );
+            assert_eq!(
+                events[0].body.get("upstream").and_then(JsonValue::as_str),
+                Some("inventory")
+            );
+            assert_eq!(
+                events[0].body.get("message").and_then(JsonValue::as_str),
+                Some("upstream ok")
+            );
+
+            assert_eq!(events[1].name, "sqlx.pool");
+            assert_eq!(events[1].level, Some(Level::Warn));
+            assert_eq!(
+                events[1].body.get("method").and_then(JsonValue::as_str),
+                Some("POST")
+            );
+            let callsite = events[1].body.get("callsite").unwrap();
+            assert!(callsite.get("file").and_then(JsonValue::as_str).is_some());
+            assert!(callsite.get("line").and_then(JsonValue::as_u64).is_some());
+
+            mem.clear();
+            let debug_sub = tracing_subscriber::registry().with(
+                TracingBridge::new()
+                    .with_max_level(Level::Debug)
+                    .with_span_fields(false)
+                    .layer(),
+            );
+            tracing::subscriber::with_default(debug_sub, || {
+                let _span = tracing::info_span!("ignored_span", secret_span_field = "no").entered();
+                tracing::debug!(target: "hyper::client", detail = "verbose");
+                Context::default().run(|| tracing::error!(target: "hyper::client", "suppressed"));
+            });
+            let after = mem.snapshot();
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].level, Some(Level::Debug));
+            assert_eq!(after[0].body.get("secret_span_field"), None);
+            assert_eq!(
+                after[0].body.get("detail").and_then(JsonValue::as_str),
+                Some("verbose")
             );
         });
-
-        // Debug callsite must short-circuit via PLF max_level_hint / Interest::never without
-        // evaluating its field expression.
-        assert_eq!(debug_evals.load(Ordering::Relaxed), 0);
-
-        let events = mem.snapshot();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].name, "hyper.client");
-        assert_eq!(events[0].level, Level::Info);
-        assert_eq!(events[0].resource.get("service"), Some("api"));
-        assert_eq!(events[0].baggage.get("request_id"), Some("req-tr-1"));
-        assert_eq!(
-            events[0].field("method").and_then(JsonValue::as_str),
-            Some("POST")
-        );
-        assert_eq!(
-            events[0].field("path").and_then(JsonValue::as_str),
-            Some("/v1/orders")
-        );
-        assert_eq!(
-            events[0].field("status").and_then(JsonValue::as_u64),
-            Some(200)
-        );
-        assert_eq!(
-            events[0].field("upstream").and_then(JsonValue::as_str),
-            Some("inventory")
-        );
-        assert_eq!(
-            events[0].field("message").and_then(JsonValue::as_str),
-            Some("upstream ok")
-        );
-
-        assert_eq!(events[1].name, "sqlx.pool");
-        assert_eq!(events[1].level, Level::Warn);
-        assert_eq!(
-            events[1].field("method").and_then(JsonValue::as_str),
-            Some("POST")
-        );
-        let callsite = events[1].field("callsite").unwrap();
-        assert!(callsite.get("file").and_then(JsonValue::as_str).is_some());
-        assert!(callsite.get("line").and_then(JsonValue::as_u64).is_some());
-
-        // `with_span_fields(false)` omits span fields; raising max_level enables debug; noop
-        // suppresses everything cleanly.
-        mem.clear();
-        let debug_sub = tracing_subscriber::registry().with(
-            TracingBridge::new()
-                .with_max_level(Level::Debug)
-                .with_span_fields(false)
-                .layer(),
-        );
-        tracing::subscriber::with_default(debug_sub, || {
-            let _span = tracing::info_span!("ignored_span", secret_span_field = "no").entered();
-            tracing::debug!(target: "hyper::client", detail = "verbose");
-            let _noop = Emitter::noop().attach();
-            tracing::error!(target: "hyper::client", "suppressed inside noop scope");
-        });
-        let after = mem.snapshot();
-        assert_eq!(after.len(), 1);
-        assert_eq!(after[0].level, Level::Debug);
-        assert_eq!(after[0].field("secret_span_field"), None);
-        assert_eq!(
-            after[0].field("detail").and_then(JsonValue::as_str),
-            Some("verbose")
-        );
     }
 
     #[test]
@@ -961,12 +456,12 @@ mod tests {
                 &self,
                 _attrs: &tracing_core::span::Attributes<'_>,
                 _id: &tracing_core::span::Id,
-                _ctx: Context<'_, S>,
+                _ctx: layer::Context<'_, S>,
             ) {
                 self.spans.fetch_add(1, Ordering::Relaxed);
             }
 
-            fn on_event(&self, _event: &tracing_core::Event<'_>, _ctx: Context<'_, S>) {
+            fn on_event(&self, _event: &tracing_core::Event<'_>, _ctx: layer::Context<'_, S>) {
                 self.events.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -989,10 +484,15 @@ mod tests {
             sibling_events: &AtomicUsize,
         ) {
             let mem = Arc::new(MemorySink::new());
-            let exact_emitter = Emitter::new(ExactNameSink {
-                expected: "db.pool",
-                mem: mem.clone(),
-            });
+            let exact_emitter = Emitter::builder()
+                .logs(
+                    Level::Info,
+                    ExactNameSink {
+                        expected: "db.pool",
+                        mem: mem.clone(),
+                    },
+                )
+                .build();
             let err = TestErr("timeout");
 
             fn emit_reusable_callsite(err: &TestErr) {
@@ -1000,15 +500,10 @@ mod tests {
             }
 
             tracing::subscriber::with_default(sub, || {
-                // 1. First hit under `Emitter::noop()` must NOT poison the callsite.
-                {
-                    let _noop = Emitter::noop().attach();
+                Context::default().run(|| {
                     emit_reusable_callsite(&err);
-                }
-                // 2. Active emitter must receive both Display and `dyn Error` faithfully as
-                //    strings.
-                {
-                    let _active = exact_emitter.attach();
+                });
+                exact_emitter.context().run(|| {
                     emit_reusable_callsite(&err);
                     tracing::error!(
                         target: "db::pool",
@@ -1017,7 +512,7 @@ mod tests {
                     );
                     let _span = tracing::debug_span!("sibling_debug_span").entered();
                     tracing::debug!(target: "db::pool", "debug for sibling only");
-                }
+                });
             });
 
             assert_eq!(spans.load(Ordering::Relaxed), 1);
@@ -1028,7 +523,7 @@ mod tests {
             for ev in &recorded {
                 assert_eq!(ev.name, "db.pool");
                 assert_eq!(
-                    ev.field("error").and_then(JsonValue::as_str),
+                    ev.body.get("error").and_then(JsonValue::as_str),
                     Some("timeout")
                 );
             }
@@ -1071,114 +566,113 @@ mod tests {
         struct NoopSibling;
         impl<S: Subscriber> Layer<S> for NoopSibling {}
 
-        let (emitter, mem) = Emitter::in_memory();
-        let _em = emitter.attach();
+        let mem = MemorySink::new();
+        let emitter = Emitter::builder().logs(Level::Debug, mem.clone()).build();
+        emitter.context().run(|| {
+            let sub = tracing_subscriber::registry()
+                .with(TracingBridge::new().layer())
+                .with(NoopSibling);
+            tracing::subscriber::with_default(sub, || {
+                let span = tracing::info_span!("req", x = tracing::field::Empty);
+                let _enter = span.enter();
+                span.record("x", tracing::field::debug(&LoggingDebug));
+                tracing::info!(target: "outer::after", "after record");
 
-        let sub = tracing_subscriber::registry()
-            .with(TracingBridge::new().layer())
-            .with(NoopSibling);
-        tracing::subscriber::with_default(sub, || {
-            let span = tracing::info_span!("req", x = tracing::field::Empty);
-            let _enter = span.enter();
-            span.record("x", tracing::field::debug(&LoggingDebug));
-            tracing::info!(target: "outer::after", "after record");
+                tracing::debug!(
+                    target: "outer::debug",
+                    v = {
+                        tracing::info!(target: "inner::nested", "nested info");
+                        5u64
+                    },
+                    "outer debug must remain filtered"
+                );
+            });
 
-            tracing::debug!(
-                target: "outer::debug",
-                v = {
-                    tracing::info!(target: "inner::nested", "nested info");
-                    5u64
-                },
-                "outer debug must remain filtered"
+            let events = mem.snapshot();
+            let names: Vec<&str> = events.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, vec!["inner.fmt", "outer.after", "inner.nested"]);
+            assert_eq!(
+                events[1].body.get("x").and_then(JsonValue::as_str),
+                Some("logged-val")
             );
-        });
 
-        let events = mem.snapshot();
-        let names: Vec<&str> = events.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["inner.fmt", "outer.after", "inner.nested"]);
-        assert_eq!(
-            events[1].field("x").and_then(JsonValue::as_str),
-            Some("logged-val")
-        );
+            mem.clear();
+            let stacked = tracing_subscriber::registry()
+                .with(TracingBridge::new().layer())
+                .with(TracingBridge::new().with_max_level(Level::Debug).layer());
+            tracing::subscriber::with_default(stacked, || {
+                let _span = tracing::info_span!("top", x = 1u64).entered();
+                let _dbg = tracing::debug_span!("dbg", y = 2u64).entered();
+                tracing::info!(target: "stacked::ev", "ok");
+            });
+            let stacked_events = mem.snapshot();
+            assert_eq!(stacked_events.len(), 2);
+            assert!(stacked_events.iter().any(|e| {
+                e.body.get("x").and_then(JsonValue::as_u64) == Some(1) && e.body.get("y").is_none()
+            }));
+            assert!(stacked_events.iter().any(|e| {
+                e.body.get("x").and_then(JsonValue::as_u64) == Some(1)
+                    && e.body.get("y").and_then(JsonValue::as_u64) == Some(2)
+            }));
 
-        mem.clear();
-        let stacked = tracing_subscriber::registry()
-            .with(TracingBridge::new().layer())
-            .with(TracingBridge::new().with_max_level(Level::Debug).layer());
-        tracing::subscriber::with_default(stacked, || {
-            let _span = tracing::info_span!("top", x = 1u64).entered();
-            let _dbg = tracing::debug_span!("dbg", y = 2u64).entered();
-            tracing::info!(target: "stacked::ev", "ok");
-        });
-        let stacked_events = mem.snapshot();
-        assert_eq!(stacked_events.len(), 2);
-        assert!(stacked_events.iter().any(|e| {
-            e.field("x").and_then(JsonValue::as_u64) == Some(1) && e.field("y").is_none()
-        }));
-        assert!(stacked_events.iter().any(|e| {
-            e.field("x").and_then(JsonValue::as_u64) == Some(1)
-                && e.field("y").and_then(JsonValue::as_u64) == Some(2)
-        }));
-
-        struct CountingField<'a>(&'a AtomicUsize);
-        impl fmt::Debug for CountingField<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                f.write_str("counted")
+            struct CountingField<'a>(&'a AtomicUsize);
+            impl fmt::Debug for CountingField<'_> {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    f.write_str("counted")
+                }
             }
-        }
 
-        mem.clear();
-        let fmt_count = AtomicUsize::new(0);
-        let emit_probe_span_and_named_events = || {
-            let s = tracing::info_span!(
-                "probe_span",
-                tracked = ?CountingField(&fmt_count),
-                late = tracing::field::Empty,
-                active_late = tracing::field::Empty
-            );
-            let _e = s.enter();
-            {
-                let _noop = Emitter::noop().attach();
-                s.record("late", tracing::field::debug(&CountingField(&fmt_count)));
-            }
-            s.record(
-                "active_late",
-                tracing::field::debug(&CountingField(&fmt_count)),
-            );
-            tracing::info!(name: "order.created", target: "shop::orders", id = 1u64);
-            tracing::info!(name: "event received", target: "shop::orders", id = 2u64);
-        };
+            mem.clear();
+            let fmt_count = AtomicUsize::new(0);
+            let emit_probe_span_and_named_events = || {
+                let s = tracing::info_span!(
+                    "probe_span",
+                    tracked = ?CountingField(&fmt_count),
+                    late = tracing::field::Empty,
+                    active_late = tracing::field::Empty
+                );
+                let _e = s.enter();
+                Context::default().run(|| {
+                    s.record("late", tracing::field::debug(&CountingField(&fmt_count)));
+                });
+                s.record(
+                    "active_late",
+                    tracing::field::debug(&CountingField(&fmt_count)),
+                );
+                tracing::info!(name: "order.created", target: "shop::orders", id = 1u64);
+                tracing::info!(name: "event received", target: "shop::orders", id = 2u64);
+            };
 
-        let stacked_probe = tracing_subscriber::registry()
-            .with(TracingBridge::new().layer())
-            .with(TracingBridge::new().with_max_level(Level::Debug).layer());
-        tracing::subscriber::with_default(stacked_probe, || {
-            {
-                let _noop = Emitter::noop().attach();
+            let stacked_probe = tracing_subscriber::registry()
+                .with(TracingBridge::new().layer())
+                .with(TracingBridge::new().with_max_level(Level::Debug).layer());
+            tracing::subscriber::with_default(stacked_probe, || {
+                Context::default().run(|| {
+                    emit_probe_span_and_named_events();
+                });
+                assert_eq!(
+                    fmt_count.load(Ordering::Relaxed),
+                    0,
+                    "noop emitter must suppress span field formatting"
+                );
                 emit_probe_span_and_named_events();
-            }
+            });
             assert_eq!(
                 fmt_count.load(Ordering::Relaxed),
-                0,
-                "noop emitter must suppress span field formatting"
+                2,
+                "stacked bridges must format both on_new_span and active on_record fields only once"
             );
-            emit_probe_span_and_named_events();
+            let named = mem.snapshot();
+            assert!(named.iter().any(|e| e.name == "order.created"
+                && e.body.get("tracked").and_then(JsonValue::as_str) == Some("counted")
+                && e.body.get("active_late").and_then(JsonValue::as_str) == Some("counted")
+                && e.body.get("late").is_none()));
+            assert!(named.iter().any(|e| e.name == "event received"
+                && e.body.get("tracked").and_then(JsonValue::as_str) == Some("counted")
+                && e.body.get("active_late").and_then(JsonValue::as_str) == Some("counted")
+                && e.body.get("late").is_none()));
         });
-        assert_eq!(
-            fmt_count.load(Ordering::Relaxed),
-            2,
-            "stacked bridges must format both on_new_span and active on_record fields only once"
-        );
-        let named = mem.snapshot();
-        assert!(named.iter().any(|e| e.name == "order.created"
-            && e.field("tracked").and_then(JsonValue::as_str) == Some("counted")
-            && e.field("active_late").and_then(JsonValue::as_str) == Some("counted")
-            && e.field("late").is_none()));
-        assert!(named.iter().any(|e| e.name == "event received"
-            && e.field("tracked").and_then(JsonValue::as_str) == Some("counted")
-            && e.field("active_late").and_then(JsonValue::as_str) == Some("counted")
-            && e.field("late").is_none()));
     }
 
     #[test]
@@ -1199,41 +693,42 @@ mod tests {
             }
         }
 
-        let (emitter, mem) = Emitter::in_memory();
-        let _em = emitter.attach();
-        let fmt_calls = AtomicUsize::new(0);
+        let mem = MemorySink::new();
+        let emitter = Emitter::builder().logs(Level::Debug, mem.clone()).build();
+        emitter.context().run(|| {
+            let fmt_calls = AtomicUsize::new(0);
 
-        let sub = tracing_subscriber::registry().with(TracingBridge::new().layer());
-        tracing::subscriber::with_default(sub, || {
-            let span = tracing::info_span!("checkout", order = "A", keep = "yes");
-            let _enter = span.enter();
+            let sub = tracing_subscriber::registry().with(TracingBridge::new().layer());
+            tracing::subscriber::with_default(sub, || {
+                let span = tracing::info_span!("checkout", order = "A", keep = "yes");
+                let _enter = span.enter();
 
-            {
-                let _g = Emitter::noop().attach();
-                span.record(
-                    "order",
-                    tracing::field::debug(&CountingDebug {
-                        value: "B",
-                        calls: &fmt_calls,
-                    }),
+                Context::default().run(|| {
+                    span.record(
+                        "order",
+                        tracing::field::debug(&CountingDebug {
+                            value: "B",
+                            calls: &fmt_calls,
+                        }),
+                    );
+                });
+                assert_eq!(
+                    fmt_calls.load(Ordering::Relaxed),
+                    0,
+                    "suppressed noop record must not invoke Debug::fmt"
                 );
-            }
+
+                tracing::info!(target: "shop::orders", "after noop record");
+            });
+
+            let events = mem.snapshot();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].name, "shop.orders");
             assert_eq!(
-                fmt_calls.load(Ordering::Relaxed),
-                0,
-                "suppressed noop record must not invoke Debug::fmt"
+                events[0].body.get("keep").and_then(JsonValue::as_str),
+                Some("yes")
             );
-
-            tracing::info!(target: "shop::orders", "after noop record");
+            assert_eq!(events[0].body.get("order"), None);
         });
-
-        let events = mem.snapshot();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].name, "shop.orders");
-        assert_eq!(
-            events[0].field("keep").and_then(JsonValue::as_str),
-            Some("yes")
-        );
-        assert_eq!(events[0].field("order"), None);
     }
 }

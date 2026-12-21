@@ -14,56 +14,41 @@
 
 use std::collections::VecDeque;
 
-use observe::Baggage;
+use observe::Attributes;
 use observe::Level;
-use observe::Resource;
 use observe::Timestamp;
 
-const PRIORITY_LEVELS: usize = 4;
+const LOG_LEVELS: usize = 4;
+const EVENT_LANE: usize = LOG_LEVELS;
+const LANES: usize = LOG_LEVELS + 1;
 
 pub(crate) struct QueuedEvent {
     pub seq: u64,
     pub queue_bytes: usize,
     pub ts: Timestamp,
-    pub level: Level,
-    pub resource: Resource,
-    pub baggage: Baggage,
+    pub level: Option<Level>,
+    pub resource: Attributes,
+    pub context: Attributes,
     pub frame: Vec<u8>,
 }
 
-pub(crate) struct IncomingRecord {
-    pub seq: u64,
-    pub priority: usize,
-    pub queue_bytes: usize,
-    pub ts: Timestamp,
-    pub level: Level,
-    pub resource: Resource,
-    pub baggage: Baggage,
-    pub frame: Vec<u8>,
-}
-
-/// Four severity priority lanes (`Error > Warn > Info > Debug`):
-/// - `3`: [`Level::Error`]
-/// - `2`: [`Level::Warn`]
-/// - `1`: [`Level::Info`]
-/// - `0`: [`Level::Debug`]
-pub(crate) const fn level_priority(level: Level) -> usize {
+pub(crate) const fn admission_priority(level: Option<Level>) -> usize {
     match level {
-        Level::Debug => 0,
-        Level::Info => 1,
-        Level::Warn => 2,
-        Level::Error => 3,
+        None | Some(Level::Debug) => 0,
+        Some(Level::Info) => 1,
+        Some(Level::Warn) => 2,
+        Some(Level::Error) => 3,
     }
 }
 
 pub(crate) struct EventQueue {
-    lanes: [VecDeque<QueuedEvent>; PRIORITY_LEVELS],
+    lanes: [VecDeque<QueuedEvent>; LANES],
     max_events: usize,
     max_bytes: usize,
     len: usize,
     bytes: usize,
     frame_bytes: usize,
-    bytes_by_priority: [usize; PRIORITY_LEVELS],
+    bytes_by_priority: [usize; LANES],
 }
 
 impl EventQueue {
@@ -75,7 +60,7 @@ impl EventQueue {
             len: 0,
             bytes: 0,
             frame_bytes: 0,
-            bytes_by_priority: [0; PRIORITY_LEVELS],
+            bytes_by_priority: [0; LANES],
         }
     }
 
@@ -95,44 +80,30 @@ impl EventQueue {
         self.frame_bytes.saturating_add(256)
     }
 
-    /// Returns the lowest priority (`0..=4`) that could still be admitted (after evicting lower
-    /// lanes) for a record of at least `min_entry_bytes`.
-    ///
-    /// Any incoming event with `priority < reject_below_priority(min_entry_bytes)` is guaranteed
-    /// to be rejected without capturing its frame first.
     pub(crate) fn reject_below_priority(&self, min_entry_bytes: usize) -> u8 {
-        for p in 0..PRIORITY_LEVELS {
+        for p in 0..LOG_LEVELS {
             if self.can_fit_after_evicting(p, min_entry_bytes) {
                 return p as u8;
             }
         }
-        PRIORITY_LEVELS as u8
+        LOG_LEVELS as u8
     }
 
-    pub(crate) fn take_all(&mut self) -> (usize, [VecDeque<QueuedEvent>; PRIORITY_LEVELS]) {
+    pub(crate) fn take_all(&mut self) -> (usize, [VecDeque<QueuedEvent>; LANES]) {
         let count = self.len;
         self.len = 0;
         self.bytes = 0;
         self.frame_bytes = 0;
-        self.bytes_by_priority = [0; PRIORITY_LEVELS];
+        self.bytes_by_priority = [0; LANES];
         (count, std::mem::take(&mut self.lanes))
     }
 
     pub(crate) fn push(
         &mut self,
-        incoming: IncomingRecord,
+        entry: QueuedEvent,
         evicted_out: &mut Vec<QueuedEvent>,
     ) -> (Result<(), QueuedEvent>, u64) {
-        let prio = incoming.priority.min(PRIORITY_LEVELS - 1);
-        let entry = QueuedEvent {
-            seq: incoming.seq,
-            queue_bytes: incoming.queue_bytes,
-            ts: incoming.ts,
-            level: incoming.level,
-            resource: incoming.resource,
-            baggage: incoming.baggage,
-            frame: incoming.frame,
-        };
+        let prio = admission_priority(entry.level);
         if entry.queue_bytes > self.max_bytes
             || !self.can_fit_after_evicting(prio, entry.queue_bytes)
         {
@@ -152,9 +123,14 @@ impl EventQueue {
         self.len += 1;
         self.bytes = self.bytes.saturating_add(entry.queue_bytes);
         self.frame_bytes = self.frame_bytes.saturating_add(entry.frame.len());
-        self.bytes_by_priority[prio] =
-            self.bytes_by_priority[prio].saturating_add(entry.queue_bytes);
-        self.lanes[prio].push_back(entry);
+        let lane = if entry.level.is_none() {
+            EVENT_LANE
+        } else {
+            prio
+        };
+        self.bytes_by_priority[lane] =
+            self.bytes_by_priority[lane].saturating_add(entry.queue_bytes);
+        self.lanes[lane].push_back(entry);
         (Ok(()), evicted)
     }
 
@@ -233,25 +209,24 @@ impl EventQueue {
 mod tests {
     use super::*;
 
-    fn dummy(seq: u64, level: Level, tag: &'static [u8]) -> IncomingRecord {
-        IncomingRecord {
+    fn dummy(seq: u64, level: Level, tag: &'static [u8]) -> QueuedEvent {
+        QueuedEvent {
             seq,
-            priority: level_priority(level),
             queue_bytes: tag.len(),
             ts: Timestamp::UNIX_EPOCH,
-            level,
-            resource: Resource::new(),
-            baggage: Baggage::new(),
+            level: Some(level),
+            resource: Attributes::default(),
+            context: Attributes::default(),
             frame: tag.to_vec(),
         }
     }
 
     #[test]
     fn test_four_lane_priority_eviction_fifo_order_and_fast_reject_threshold() {
-        assert_eq!(level_priority(Level::Debug), 0);
-        assert_eq!(level_priority(Level::Info), 1);
-        assert_eq!(level_priority(Level::Warn), 2);
-        assert_eq!(level_priority(Level::Error), 3);
+        assert_eq!(admission_priority(Some(Level::Debug)), 0);
+        assert_eq!(admission_priority(Some(Level::Info)), 1);
+        assert_eq!(admission_priority(Some(Level::Warn)), 2);
+        assert_eq!(admission_priority(Some(Level::Error)), 3);
 
         let mut queue = EventQueue::new(3, 1024);
         let mut evicted = Vec::new();

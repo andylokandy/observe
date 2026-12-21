@@ -13,8 +13,9 @@
 # limitations under the License.
 
 [package]
-description = "Internal zero-dependency procedural macro helpers for the observe crate."
-name = "observe-macros"
+description = "Explicit W3C baggage and trace context propagation for observe."
+keywords = ["observability", "baggage", "traceparent", "observe", "w3c"]
+name = "observe-w3c"
 version = "0.1.0"
 
 categories.workspace = true
@@ -24,8 +25,9 @@ readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[lib]
-proc-macro = true
+[dependencies]
+baggage = { workspace = true }
+observe = { workspace = true }
 
 [lints]
 workspace = true

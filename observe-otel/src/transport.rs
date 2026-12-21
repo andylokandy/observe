@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use flate2::write::GzEncoder;
-use observe::Emitter;
+use observe::Context;
 use observe::Timestamp;
 use reqwest::Client;
 use reqwest::Url;
@@ -328,8 +328,7 @@ async fn prepare_payload_async(
 ) -> Result<(Vec<u8>, Option<&'static str>), Option<String>> {
     if compression == Compression::Gzip && batch.len() >= GZIP_BLOCKING_THRESHOLD_BYTES {
         let mut handle = tokio::task::spawn_blocking(move || {
-            let _noop = Emitter::noop().attach();
-            prepare_payload(batch, compression)
+            Context::default().run(|| prepare_payload(batch, compression))
         });
         let joined = if let Some(rem) = remaining_shutdown_budget() {
             if rem.is_zero() {
@@ -398,8 +397,6 @@ async fn prepare_payload_async(
     }
 }
 
-/// Compresses and delivers one OTLP Protobuf logs batch with bounded retries and shutdown-deadline
-/// cancellation.
 pub(crate) async fn send_batch(
     ctx: TransportContext<'_>,
     batch: Vec<u8>,

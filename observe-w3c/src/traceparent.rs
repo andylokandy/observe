@@ -15,7 +15,6 @@
 use std::fmt;
 use std::str::FromStr;
 
-/// Error returned when parsing a malformed W3C `traceparent` header value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TraceParentError;
 
@@ -27,14 +26,6 @@ impl fmt::Display for TraceParentError {
 
 impl std::error::Error for TraceParentError {}
 
-/// Decoupled, stack-allocated W3C Trace Context `traceparent` value
-/// (`00-{trace_id}-{parent_id}-{flags}`).
-///
-/// [`TraceParent`] parses and formats W3C `traceparent` headers without mutating or polluting W3C
-/// [`Baggage`][crate::Baggage] headers and without fabricating synthetic random span IDs. At trust
-/// boundaries that correlate logs with upstream traces, bind [`TraceParent::trace_id`] onto a fresh
-/// [`Baggage`][crate::Baggage] before overlaying sanitized peer baggage via `merge_from` (stripping
-/// any untrusted `trace_id`, `span_id`, and `trace_flags` keys first).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TraceParent {
     trace_id: [u8; 32],
@@ -44,11 +35,8 @@ pub struct TraceParent {
 }
 
 impl TraceParent {
-    /// Standard W3C Trace Context HTTP header name (`"traceparent"`).
     pub const HEADER: &'static str = "traceparent";
 
-    /// Constructs a version-`00` [`TraceParent`] from validated lowercase hexadecimal `trace_id`
-    /// (32 chars, non-zero), `parent_id` (16 chars, non-zero), and raw 8-bit `flags`.
     pub fn new(trace_id: &str, parent_id: &str, flags: u8) -> Option<Self> {
         if !is_valid_hex_id(trace_id.as_bytes(), 32) || !is_valid_hex_id(parent_id.as_bytes(), 16) {
             return None;
@@ -67,12 +55,6 @@ impl TraceParent {
         })
     }
 
-    /// Parses a W3C `traceparent` header value, returning `None` if malformed, version `ff`, or
-    /// carrying an all-zero `trace_id` or `parent_id`.
-    ///
-    /// Trims optional leading and trailing HTTP OWS (`SP` / `HTAB`), enforces strict version-`00`
-    /// 4-field layout, and accepts future version (`01..=fe`) trailing fields per W3C Trace
-    /// Context §3.2.2.5.
     pub fn parse(header: &str) -> Option<Self> {
         let mut parts = trim_http_ows(header).split('-');
         let version = parts.next()?;
@@ -106,28 +88,22 @@ impl TraceParent {
         })
     }
 
-    /// Returns the 32-character lowercase hexadecimal `trace_id`.
     pub fn trace_id(&self) -> &str {
         std::str::from_utf8(&self.trace_id).expect("validated lowercase ASCII hex")
     }
 
-    /// Returns the 16-character lowercase hexadecimal `parent_id`.
     pub fn parent_id(&self) -> &str {
         std::str::from_utf8(&self.parent_id).expect("validated lowercase ASCII hex")
     }
 
-    /// Returns the raw 8-bit W3C trace flags byte.
     pub const fn flags(&self) -> u8 {
         self.flags
     }
 
-    /// Returns the 2-character lowercase hexadecimal representation of `flags` (for example
-    /// `"01"`).
     pub fn flags_hex(&self) -> &str {
         std::str::from_utf8(&self.flags_hex).expect("validated lowercase ASCII hex")
     }
 
-    /// Returns `true` when the W3C `sampled` flag (`flags & 0x01`) is set.
     pub const fn is_sampled(&self) -> bool {
         (self.flags & 0x01) != 0
     }

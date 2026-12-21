@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! OpenTelemetry OTLP v1 Protobuf (`application/x-protobuf`) logs wire types powered by `prost`
-//! derive structs (no `protoc` or `prost-build` required).
-
 use prost::Message;
 use prost::encoding::encoded_len_varint;
 use prost::encoding::key_len;
@@ -39,8 +36,6 @@ pub(crate) struct ResourceLogs {
     pub scope_logs: Vec<ScopeLogs>,
 }
 
-/// Wire-compatible `opentelemetry.proto.logs.v1.ScopeLogs` storing pre-encoded `LogRecord` bytes
-/// in repeated field `2` so queued records are assembled into batches without re-serialization.
 #[derive(Clone, PartialEq, Message)]
 pub(crate) struct ScopeLogs {
     #[prost(message, optional, tag = "1")]
@@ -176,22 +171,26 @@ pub(crate) fn instrumentation_scope() -> InstrumentationScope {
     }
 }
 
-/// Exact serialized byte length of a length-delimited Protobuf field with field number `tag`.
 pub(crate) fn ld_field_len(tag: u32, payload_len: usize) -> usize {
     key_len(tag)
         .saturating_add(encoded_len_varint(payload_len as u64))
         .saturating_add(payload_len)
 }
 
-/// Exact serialized byte length of a string `KeyValue` message field (zero allocation).
-pub(crate) fn string_kv_len(tag: u32, key: &str, value: &str) -> usize {
-    let key_part = if key.is_empty() {
+pub(crate) fn key_len_bytes(key: &str) -> usize {
+    if key.is_empty() {
         0
     } else {
         ld_field_len(1, key.len())
-    };
-    let av_len = ld_field_len(1, value.len());
-    ld_field_len(tag, key_part.saturating_add(ld_field_len(2, av_len)))
+    }
+}
+
+pub(crate) fn kv_len(tag: u32, key_len: usize, value_len: usize) -> usize {
+    ld_field_len(tag, key_len.saturating_add(ld_field_len(2, value_len)))
+}
+
+pub(crate) fn string_kv_len(tag: u32, key: &str, value: &str) -> usize {
+    kv_len(tag, key_len_bytes(key), ld_field_len(1, value.len()))
 }
 
 fn scope_field_len() -> usize {
@@ -218,12 +217,10 @@ fn resource_logs_field_len(res_msg_len: usize, records_inner_len: usize) -> usiz
     ld_field_len(1, res_field.saturating_add(ld_field_len(2, scope_logs_len)))
 }
 
-/// Exact serialized byte length of a standalone single-record `ExportLogsServiceRequest`.
 pub(crate) fn standalone_logs_batch_len(res_msg_len: usize, rec_len: usize) -> usize {
     resource_logs_field_len(res_msg_len, ld_field_len(2, rec_len))
 }
 
-/// Exact byte delta of appending a `rec_len`-byte `LogRecord` to an `ExportLogsServiceRequest`.
 pub(crate) fn logs_batch_add_delta(
     existing_records_inner_len: Option<usize>,
     res_msg_len: usize,
@@ -239,7 +236,6 @@ pub(crate) fn logs_batch_add_delta(
     }
 }
 
-/// Decodes a Protobuf `ExportLogsServiceResponse`.
 pub(crate) fn parse_otlp_protobuf_response(
     body: &[u8],
     expected_records: usize,
@@ -276,14 +272,13 @@ pub(crate) fn parse_otlp_protobuf_response(
 
 #[cfg(test)]
 mod tests {
-    use observe::Baggage;
+    use observe::Attributes;
     use observe::Event;
-    use observe::JsonMap;
-    use observe::JsonValue;
+    use observe::Fields;
     use observe::Level;
-    use observe::Resource as ObserveResource;
     use observe::Timestamp;
-    use observe::Value;
+    use serde_json::Map as JsonMap;
+    use serde_json::Value as JsonValue;
 
     use super::*;
     use crate::encode;
@@ -312,41 +307,39 @@ mod tests {
 
     #[test]
     fn test_otlp_wire_layout_sizing_recursion_and_multi_resource() {
-        let res = ObserveResource::new().with("service", "checkout");
+        let res: Attributes =
+            serde_json::from_value(serde_json::json!({"service":"checkout"})).unwrap();
         let defaults = vec![("deployment.environment".to_owned(), "prod".to_owned())];
-        let callsite = [
-            ("file", Value::Str("checkout.rs")),
-            ("line", Value::Uint(42)),
-        ];
-        let err_obj = [("type", Value::Str("TimeoutError"))];
-        let tags = [Value::Str("vip"), Value::Null];
-        let body = [
-            ("message", Value::Str("order failed")),
-            ("callsite", Value::Object(&callsite)),
-            ("u64_hi", Value::Uint((i64::MAX as u64) + 1)),
-            ("huge_u64", Value::Uint(u64::MAX)),
-            ("neg_int", Value::Int(-42)),
-            ("ratio", Value::Float(0.5)),
-            ("nan_val", Value::Float(f64::NAN)),
-            ("empty_str", Value::Str("")),
-            ("zero_int", Value::Int(0)),
-            ("flag_false", Value::Bool(false)),
-            ("tags", Value::Array(&tags)),
-            ("error", Value::Object(&err_obj)),
-        ];
-        let bag = Baggage::new()
-            .with("tenant_id", "acme")
-            .with("trace_id", "4bf92f3577b34da6a3ce929d0e0e4736")
-            .with("trace_flags", "01")
-            .with("span_id", "00f067aa0bc902b7");
-
+        let context: Attributes = serde_json::from_value(serde_json::json!({
+            "tenant_id":"acme",
+            "trace_id":"4bf92f3577b34da6a3ce929d0e0e4736",
+            "trace_flags":"01",
+            "span_id":"00f067aa0bc902b7",
+        }))
+        .unwrap();
         let ev = Event {
             ts: Timestamp::new(1_797_750_800, 123_456_789).unwrap(),
-            level: Level::Error,
+            level: Some(Level::Error),
             name: "checkout.failed",
             resource: &res,
-            baggage: &bag,
-            body: &body,
+            context: &context,
+            body: Fields(&[
+                ("message", &"order failed"),
+                (
+                    "callsite",
+                    &serde_json::json!({"file":"checkout.rs","line":42}),
+                ),
+                ("u64_hi", &((i64::MAX as u64) + 1)),
+                ("huge_u64", &u64::MAX),
+                ("neg_int", &-42),
+                ("ratio", &0.5),
+                ("nan_val", &f64::NAN),
+                ("empty_str", &""),
+                ("zero_int", &0),
+                ("flag_false", &false),
+                ("tags", &(Some("vip"), Option::<String>::None)),
+                ("error", &serde_json::json!({"type":"TimeoutError"})),
+            ]),
         };
 
         let proto_res = encode::encode_resource(&res, &defaults);
@@ -429,8 +422,6 @@ mod tests {
                 .any(|kv| matches!(kv.key.as_str(), "trace_id" | "span_id" | "trace_flags"))
         );
 
-        // Deep nesting caps at 24 container levels (under prost's 100 recursion limit) while exact
-        // depth 24 preserves its leaf value.
         let mut deep_obj = JsonValue::String("leaf".to_owned());
         for _ in 0..64 {
             let mut m = JsonMap::new();
@@ -441,19 +432,15 @@ mod tests {
         for _ in 0..24 {
             leaf_24 = JsonValue::Array(vec![leaf_24]);
         }
-        let empty_bag = Baggage::new();
-        let deep_body = [
-            ("deep_obj", Value::serde(&deep_obj)),
-            ("exact24", Value::serde(&leaf_24)),
-        ];
+        let empty = Attributes::default();
         let deep_enc = encode::encode_event(
             &Event {
                 ts: Timestamp::UNIX_EPOCH,
-                level: Level::Info,
+                level: None,
                 name: "deep.nested",
                 resource: &res,
-                baggage: &empty_bag,
-                body: &deep_body,
+                context: &empty,
+                body: Fields(&[("deep_obj", &deep_obj), ("exact24", &leaf_24)]),
             },
             &[],
             64 * 1024,
@@ -473,8 +460,8 @@ mod tests {
         assert!(deep_payload.windows(7).any(|w| w == b"LEAF_24"));
         DecodedRequest::decode(deep_payload.as_slice()).unwrap();
 
-        // Multi-resource `logs_batch_add_delta` matches `encode_to_vec().len()` exactly.
-        let res_b = ObserveResource::new().with("service", "billing");
+        let res_b: Attributes =
+            serde_json::from_value(serde_json::json!({"service":"billing"})).unwrap();
         let e1 = encode::encode_event(&ev, &[], 64 * 1024, 64 * 1024).unwrap();
         let ev2 = Event {
             resource: &res_b,

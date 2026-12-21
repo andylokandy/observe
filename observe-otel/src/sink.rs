@@ -30,10 +30,9 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
-use observe::Emitter;
+use observe::Attributes;
+use observe::Context;
 use observe::Event;
-use observe::FutureExt as _;
-use observe::Resource;
 use observe::Sink;
 use prost::Message as _;
 use reqwest::Client;
@@ -53,10 +52,9 @@ use crate::config::parse_otlp_logs_url;
 use crate::config::validate_endpoint;
 use crate::encode;
 use crate::encode::EncodedRecord;
-use crate::encode::baggage_queue_bytes;
+use crate::encode::attributes_queue_bytes;
 use crate::encode::encode_resource;
 use crate::encode::resource_len;
-use crate::encode::resource_queue_bytes;
 use crate::encode::same_otlp_resource;
 use crate::encode::sanitize_diagnostic_snippet;
 use crate::frame::BufferPool;
@@ -64,9 +62,8 @@ use crate::frame::POOL_INIT_CAP;
 use crate::frame::capture_event_frame;
 use crate::proto;
 use crate::queue::EventQueue;
-use crate::queue::IncomingRecord;
 use crate::queue::QueuedEvent;
-use crate::queue::level_priority;
+use crate::queue::admission_priority;
 use crate::transport::LogsEndpoint;
 use crate::transport::SendOutcome;
 use crate::transport::TransportContext;
@@ -221,8 +218,7 @@ impl SinkInner {
 
     fn report_error(&self, message: &str) {
         if let Some(handler) = &self.on_error {
-            let _suppressed = Emitter::noop().attach();
-            run_isolated_callback(|| handler(message));
+            Context::default().run(|| run_isolated_callback(|| handler(message)));
             return;
         }
         let emit_suppressed = self
@@ -404,9 +400,6 @@ impl Drop for SinkHandle {
     }
 }
 
-/// Non-blocking, byte-bounded, 4-lane severity-priority [`Sink`] exporting batches of [`Event`]
-/// records via OTLP/HTTP binary Protobuf (`application/x-protobuf`, default `gzip` compression) to
-/// `POST /v1/logs` on a Tokio task.
 #[derive(Clone)]
 pub struct OtlpSink {
     handle: Arc<SinkHandle>,
@@ -426,24 +419,10 @@ impl fmt::Debug for OtlpSink {
 }
 
 impl OtlpSink {
-    /// Builds and spawns an [`OtlpSink`] onto the current Tokio runtime from standard
-    /// `OTEL_EXPORTER_OTLP_LOGS_*` / `OTEL_EXPORTER_OTLP_*` / `OTEL_SERVICE_NAME` /
-    /// `OTEL_RESOURCE_ATTRIBUTES` environment variables.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`OtlpError`] if called outside a Tokio runtime or if environment variables or
-    /// HTTP client configuration are invalid.
     pub fn from_env() -> Result<Self, OtlpError> {
         Self::spawn(OtlpSinkConfig::from_env()?)
     }
 
-    /// Validates `config` and spawns the background OTLP/HTTP batch worker task onto the current
-    /// Tokio runtime.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`OtlpError`] if called outside a Tokio runtime or if `config` is invalid.
     pub fn spawn(config: OtlpSinkConfig) -> Result<Self, OtlpError> {
         let handle = tokio::runtime::Handle::try_current().map_err(|err| {
             OtlpError::new(format!("OtlpSink::spawn requires a Tokio runtime: {err}"))
@@ -451,12 +430,6 @@ impl OtlpSink {
         Self::spawn_on(&handle, config)
     }
 
-    /// Validates `config` and spawns the background OTLP/HTTP batch worker task onto `handle`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`OtlpError`] if `config.endpoint`, headers, client, or timeout ranges are
-    /// invalid.
     pub fn spawn_on(
         handle: &tokio::runtime::Handle,
         config: OtlpSinkConfig,
@@ -540,17 +513,18 @@ impl OtlpSink {
         // Construct `WorkerDoneGuard` BEFORE spawning so dropping or cancelling the runtime prior
         // to the worker task's first poll still marks the worker done and abandons queued events.
         let done_guard = WorkerDoneGuard(inner.clone());
-        let join_handle = handle.spawn(
-            worker_loop(inner.clone(), done_guard, cmd_rx, shutdown_rx)
-                .in_scope(Emitter::noop().scope()),
-        );
+        let join_handle = handle.spawn(Context::default().bind(worker_loop(
+            inner.clone(),
+            done_guard,
+            cmd_rx,
+            shutdown_rx,
+        )));
         let _ = inner.worker_abort.set(join_handle.abort_handle());
         Ok(Self {
             handle: Arc::new(SinkHandle { inner }),
         })
     }
 
-    /// Returns a lock-free snapshot of delivery and queue counters.
     pub fn stats(&self) -> OtlpStats {
         let inner = &self.handle.inner;
         OtlpStats {
@@ -561,25 +535,16 @@ impl OtlpSink {
         }
     }
 
-    /// Flushes all events enqueued prior to this call asynchronously, returning `true` when they
-    /// finished draining cleanly.
     pub async fn flush(&self) -> bool {
         self.handle.inner.flush().await
     }
 
-    /// Flushes all events enqueued prior to this call asynchronously up to `timeout`, returning
-    /// `true` when they finished draining within `timeout`.
     pub async fn flush_timeout(&self, timeout: Duration) -> bool {
         tokio::time::timeout(timeout, self.handle.inner.flush())
             .await
             .unwrap_or(false)
     }
 
-    /// Initiates idempotent shutdown, drains remaining buffered events up to
-    /// `shutdown_drain_timeout`, and awaits worker task termination within the configured bound.
-    ///
-    /// Awaiting an active worker requires a Tokio runtime with timers enabled; when the worker has
-    /// already finished, this method returns immediately without arming a timer.
     pub async fn shutdown(&self) {
         let inner = &self.handle.inner;
         inner.begin_shutdown();
@@ -616,7 +581,7 @@ impl Sink for OtlpSink {
             inner.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let priority = level_priority(event.level);
+        let priority = admission_priority(event.level);
         if (priority as u8) < inner.reject_below_priority.load(Ordering::Acquire) {
             inner.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -627,19 +592,17 @@ impl Sink for OtlpSink {
         // the background worker.
         let res_len = resource_len(event.resource, &inner.default_resource_attrs);
         let mut frame = inner.buffer_pool.checkout();
-        if capture_event_frame(
+        if let Err(error) = capture_event_frame(
             event,
             &mut frame,
             res_len,
             inner.max_single_event_bytes,
             inner.max_batch_bytes,
-        )
-        .is_err()
-        {
+        ) {
             inner.buffer_pool.recycle(frame);
             inner.dropped.fetch_add(1, Ordering::Relaxed);
             inner.push_fg_error(format!(
-                "captured OTLP log record '{}' exceeded size limits (event={} bytes, batch={} bytes)",
+                "OTLP record '{}' {error} (event={} bytes, batch={} bytes)",
                 sanitize_diagnostic_snippet(event.name, 128),
                 inner.max_single_event_bytes,
                 inner.max_batch_bytes,
@@ -653,11 +616,11 @@ impl Sink for OtlpSink {
         }
 
         let resource = event.resource.clone();
-        let baggage = event.baggage.clone();
+        let context = event.context.clone();
         let queue_bytes = MIN_ENTRY_BYTES
             .saturating_add(frame.capacity())
-            .saturating_add(resource_queue_bytes(&resource))
-            .saturating_add(baggage_queue_bytes(&baggage));
+            .saturating_add(attributes_queue_bytes(&resource))
+            .saturating_add(attributes_queue_bytes(&context));
 
         let mut evicted = Vec::new();
         let rejected;
@@ -667,21 +630,20 @@ impl Sink for OtlpSink {
                 drop(state);
                 inner.buffer_pool.recycle(frame);
                 drop(resource);
-                drop(baggage);
+                drop(context);
                 inner.dropped.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             let was_empty = state.queue.is_empty();
             let seq = state.enqueued_seq + 1;
             let (push_res, dropped) = state.queue.push(
-                IncomingRecord {
+                QueuedEvent {
                     seq,
-                    priority,
                     queue_bytes,
                     ts: event.ts,
                     level: event.level,
                     resource,
-                    baggage,
+                    context,
                     frame,
                 },
                 &mut evicted,
@@ -1037,14 +999,14 @@ impl Drop for DropGuard<'_> {
 }
 
 struct ResourceGroup {
-    source: Resource,
+    source: Attributes,
     proto_resource: Option<proto::Resource>,
     res_msg_len: usize,
     records_inner_len: usize,
     records: Vec<Vec<u8>>,
 }
 
-fn new_group(inner: &SinkInner, resource: Resource, encoded: EncodedRecord) -> ResourceGroup {
+fn new_group(inner: &SinkInner, resource: Attributes, encoded: EncodedRecord) -> ResourceGroup {
     let proto_resource = encode_resource(&resource, &inner.default_resource_attrs);
     debug_assert_eq!(
         encoded.res_len,
@@ -1101,7 +1063,7 @@ async fn deliver_entries(
                 ts: entry.ts,
                 level: entry.level,
                 resource: &entry.resource,
-                baggage: &entry.baggage,
+                context: &entry.context,
                 frame_bytes: &entry.frame,
             },
             &encode::EncodeLimits {
@@ -1168,9 +1130,6 @@ async fn deliver_entries(
     false
 }
 
-/// Runs synchronous diagnostic reporting (`on_error` or rate-limited `stderr`) off the async
-/// executor thread so slow callbacks cannot block the worker task, hang `flush()`, or push
-/// `shutdown()` past `shutdown_drain_timeout` (including on single-threaded Tokio runtimes).
 async fn report_error_async(
     inner: &Arc<SinkInner>,
     message: String,
@@ -1270,8 +1229,8 @@ mod tests {
     use std::net::TcpStream;
 
     use flate2::read::GzDecoder;
-    use observe::Baggage;
-    use observe::attach_baggage;
+    use observe::Emitter;
+    use observe::Level;
 
     use super::*;
     use crate::config::Compression;
@@ -1419,18 +1378,20 @@ mod tests {
                 .on_error(move |msg| errors_c.lock().unwrap().push(msg.to_owned())),
         )
         .unwrap();
-        let emitter = Emitter::new(sink.clone()).with_resource("service", "checkout");
-        {
-            let _em = emitter.attach();
-            let _bag = attach_baggage(
-                Baggage::new()
-                    .with("tenant_id", "acme")
-                    .with("trace_id", "4bf92f3577b34da6a3ce929d0e0e4736")
-                    .with("trace_flags", "01"),
-            );
-            observe::info!("checkout.started", items = 3u64);
-            observe::warn!("checkout.slow", duration_s = 1.25f64);
-        }
+        let emitter = Emitter::builder()
+            .resource("service", "checkout")
+            .events(sink.clone())
+            .logs(Level::Warn, sink.clone())
+            .build();
+        emitter
+            .context()
+            .with("tenant_id", "acme")
+            .with("trace_id", "4bf92f3577b34da6a3ce929d0e0e4736")
+            .with("trace_flags", "01")
+            .run(|| {
+                observe::event!("checkout.started", items = 3u64);
+                observe::warn!("checkout.slow", duration_s = 1.25f64);
+            });
 
         assert!(sink.flush().await);
         sink.shutdown().await;
@@ -1488,22 +1449,21 @@ mod tests {
                 }),
         )
         .unwrap();
-        {
-            let _em = Emitter::new(sink.clone()).attach();
-            observe::info!("split.a", payload = "a".repeat(120));
-            observe::info!("split.b", payload = "b".repeat(120));
-            observe::info!("oversize.c", payload = "c".repeat(300));
-        }
-        // Oversize diagnostics are dispatched asynchronously on the background worker rather
-        // than blocking the emitting thread.
+        Emitter::builder()
+            .logs(Level::Debug, sink.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("split.a", payload = "a".repeat(120));
+                observe::info!("split.b", payload = "b".repeat(120));
+                observe::info!("oversize.c", payload = "c".repeat(300));
+            });
         sink.shutdown().await;
         assert_eq!(oversize_errors.load(Ordering::Relaxed), 1);
         server.join().unwrap();
         assert_eq!((sink.stats().delivered, sink.stats().dropped), (2, 1));
         assert!(sizes.lock().unwrap().iter().all(|&sz| sz <= 350));
 
-        // 4-lane priority eviction + pre-encode fast-reject threshold transitions (`0 -> 2 -> 3 ->
-        // 4`).
         let sat = OtlpSink::spawn(
             OtlpSinkConfig::new("http://127.0.0.1:4318")
                 .compression(Compression::None)
@@ -1513,38 +1473,41 @@ mod tests {
                 .shutdown_drain_timeout(Duration::ZERO),
         )
         .unwrap();
-        {
-            let _em = Emitter::new(sat.clone()).attach();
-            observe::info!("q.info.1");
-            observe::info!("q.info.2");
-            assert_eq!(
-                sat.handle
-                    .inner
-                    .reject_below_priority
-                    .load(Ordering::Acquire),
-                2
-            );
-            observe::debug!("q.debug.fast_dropped");
-            observe::info!("q.info.fast_dropped");
-            observe::warn!("q.warn.evicts_info");
-            observe::error!("q.error.evicts_info");
-            assert_eq!(
-                sat.handle
-                    .inner
-                    .reject_below_priority
-                    .load(Ordering::Acquire),
-                3
-            );
-            observe::warn!("q.warn.fast_dropped");
-            observe::error!("q.error.evicts_warn");
-            assert_eq!(
-                sat.handle
-                    .inner
-                    .reject_below_priority
-                    .load(Ordering::Acquire),
-                4
-            );
-        }
+        Emitter::builder()
+            .logs(Level::Debug, sat.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("q.info.1");
+                observe::info!("q.info.2");
+                assert_eq!(
+                    sat.handle
+                        .inner
+                        .reject_below_priority
+                        .load(Ordering::Acquire),
+                    2
+                );
+                observe::debug!("q.debug.fast_dropped");
+                observe::info!("q.info.fast_dropped");
+                observe::warn!("q.warn.evicts_info");
+                observe::error!("q.error.evicts_info");
+                assert_eq!(
+                    sat.handle
+                        .inner
+                        .reject_below_priority
+                        .load(Ordering::Acquire),
+                    3
+                );
+                observe::warn!("q.warn.fast_dropped");
+                observe::error!("q.error.evicts_warn");
+                assert_eq!(
+                    sat.handle
+                        .inner
+                        .reject_below_priority
+                        .load(Ordering::Acquire),
+                    4
+                );
+            });
         assert_eq!((sat.stats().queued_events, sat.stats().dropped), (2, 6));
         sat.shutdown().await;
         assert_eq!((sat.stats().queued_events, sat.stats().dropped), (0, 8));
@@ -1575,11 +1538,14 @@ mod tests {
                 .on_error(move |msg| errors_c.lock().unwrap().push(msg.to_owned())),
         )
         .unwrap();
-        {
-            let _em = Emitter::new(sink.clone()).attach();
-            observe::info!("overlap.first");
-            observe::info!("overlap.second");
-        }
+        Emitter::builder()
+            .logs(Level::Debug, sink.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("overlap.first");
+                observe::info!("overlap.second");
+            });
         let flush_task = tokio::spawn({
             let s = sink.clone();
             async move { s.flush().await }
@@ -1603,7 +1569,6 @@ mod tests {
         assert!(errors.lock().unwrap().is_empty());
         assert_eq!((sink.stats().delivered, sink.stats().dropped), (2, 0));
 
-        // Shutdown deadline aborts stalled request and reports `flush() == false`.
         let (got_tx, got_rx) = oneshot::channel();
         let (rel_tx, rel_rx) = std::sync::mpsc::channel();
         let mut got_tx = Some(got_tx);
@@ -1621,10 +1586,13 @@ mod tests {
                 .push_interval(Duration::from_secs(60)),
         )
         .unwrap();
-        {
-            let _g = Emitter::new(stall.clone()).attach();
-            observe::info!("stalled.on.shutdown");
-        }
+        Emitter::builder()
+            .logs(Level::Debug, stall.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("stalled.on.shutdown");
+            });
         let stall_flush = tokio::spawn({
             let s = stall.clone();
             async move { s.flush().await }
@@ -1637,7 +1605,6 @@ mod tests {
         let _ = rel_tx.send(());
         stall_srv.join().unwrap();
 
-        // Non-Protobuf HTTP 200 Content-Type rejected; last `Drop` initiates shutdown cleanly.
         let (ct_addr, ct_srv) = spawn_server(1, |_, _, _, stream| {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -1653,10 +1620,13 @@ mod tests {
         )
         .unwrap();
         let done_rx = ct_sink.handle.inner.worker_done_tx.subscribe();
-        {
-            let _g = Emitter::new(ct_sink.clone()).attach();
-            observe::info!("bad.content_type");
-        }
+        Emitter::builder()
+            .logs(Level::Debug, ct_sink.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("bad.content_type");
+            });
         assert!(ct_sink.flush().await);
         assert_eq!((ct_sink.stats().delivered, ct_sink.stats().dropped), (0, 1));
         assert!(
@@ -1683,7 +1653,7 @@ mod tests {
         });
         let panicking_client = ClientBuilder::new()
             .redirect(redirect::Policy::custom(|_| {
-                assert!(Emitter::current().is_noop());
+                assert!(Context::current_if_enabled(Some(Level::Error)).is_none());
                 panic!("boom in redirect")
             }))
             .build()
@@ -1696,11 +1666,14 @@ mod tests {
                 .push_interval(Duration::from_secs(60)),
         )
         .unwrap();
-        {
-            let _em = Emitter::new(panic_sink.clone()).attach();
-            observe::info!("panic.first");
-            observe::info!("panic.second_queued");
-        }
+        Emitter::builder()
+            .logs(Level::Debug, panic_sink.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("panic.first");
+                observe::info!("panic.second_queued");
+            });
         assert!(!panic_sink.flush().await);
         panic_sink.shutdown().await;
         redir_srv.join().unwrap();
@@ -1726,17 +1699,20 @@ mod tests {
                 .max_retries(2)
                 .push_interval(Duration::from_secs(60))
                 .on_error(move |_| {
-                    assert!(Emitter::current().is_noop());
+                    assert!(Context::current_if_enabled(Some(Level::Error)).is_none());
                     cb_calls_c.fetch_add(1, Ordering::SeqCst);
                     observe::error!("reentrant.must_be_suppressed");
                     panic!("on_error callback panic must be caught");
                 }),
         )
         .unwrap();
-        {
-            let _em = Emitter::new(err_sink.clone()).attach();
-            observe::info!("permanent.400.stalled_body");
-        }
+        Emitter::builder()
+            .logs(Level::Debug, err_sink.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("permanent.400.stalled_body");
+            });
         assert!(err_sink.flush().await);
         err_sink.shutdown().await;
         err_srv.join().unwrap();
@@ -1752,7 +1728,6 @@ mod tests {
             (0, 1)
         );
 
-        // Diagnostic rate-limiter and fail-open stderr writer.
         let mut rate = ErrorLogState::new();
         let t0 = Instant::now();
         assert_eq!(rate.check_emit(t0, ERROR_LOG_INTERVAL), Some(0));
@@ -1773,7 +1748,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_flush_barrier_unpolled_worker_cleanup_and_slow_on_error_shutdown_deadline() {
-        // 1. Concurrent emit + flush must never resolve `true` while HTTP delivery is stalled.
         let (req_seen_tx, req_seen_rx) = oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let mut req_seen_tx = Some(req_seen_tx);
@@ -1791,8 +1765,11 @@ mod tests {
         )
         .unwrap();
         let flush_fut = {
-            let _em = Emitter::new(barrier_sink.clone()).attach();
-            observe::info!("barrier.event");
+            Emitter::builder()
+                .events(barrier_sink.clone())
+                .build()
+                .context()
+                .run(|| observe::event!("barrier.event"));
             let s = barrier_sink.clone();
             tokio::spawn(async move { s.flush().await })
         };
@@ -1808,7 +1785,6 @@ mod tests {
         stall_srv.join().unwrap();
         assert_eq!(barrier_sink.stats().delivered, 1);
 
-        // 2. Dropping a current-thread runtime before polling the worker must not hang shutdown.
         let unpolled_sink = std::thread::spawn(|| {
             let unpolled_rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1820,10 +1796,13 @@ mod tests {
                     .push_interval(Duration::from_secs(60)),
             )
             .unwrap();
-            {
-                let _em = Emitter::new(sink.clone()).attach();
-                observe::info!("unpolled.queued");
-            }
+            Emitter::builder()
+                .logs(Level::Debug, sink.clone())
+                .build()
+                .context()
+                .run(|| {
+                    observe::info!("unpolled.queued");
+                });
             drop(unpolled_rt);
             sink
         })
@@ -1842,9 +1821,6 @@ mod tests {
             (0, 1)
         );
 
-        // 3. Slow synchronous `on_error` callback must not push `shutdown()` past its deadline,
-        // even on a single-threaded Tokio runtime. Synchronize on callback entry before starting
-        // shutdown so the HTTP server always completes deterministically.
         let (err_addr, err_srv) = spawn_server(1, |_, _, _, stream| {
             let _ = stream.write_all(
                 b"HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad",
@@ -1865,10 +1841,13 @@ mod tests {
                 }),
         )
         .unwrap();
-        {
-            let _em = Emitter::new(slow_sink.clone()).attach();
-            observe::info!("slow.error.callback");
-        }
+        Emitter::builder()
+            .logs(Level::Debug, slow_sink.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("slow.error.callback");
+            });
         let slow_flush = tokio::spawn({
             let s = slow_sink.clone();
             async move { s.flush().await }
@@ -1884,18 +1863,19 @@ mod tests {
             "shutdown() took {elapsed:?} despite 20ms deadline with 250ms on_error callback"
         );
 
-        // 4. Zero `shutdown_drain_timeout` drops queued events and resolves both pending and
-        // subsequent `flush()` calls with `false`.
         let zero_sink = OtlpSink::spawn(
             OtlpSinkConfig::new("http://127.0.0.1:4318/v1/logs")
                 .push_interval(Duration::from_secs(60))
                 .shutdown_drain_timeout(Duration::ZERO),
         )
         .unwrap();
-        {
-            let _em = Emitter::new(zero_sink.clone()).attach();
-            observe::info!("zero_timeout.queued");
-        }
+        Emitter::builder()
+            .logs(Level::Debug, zero_sink.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("zero_timeout.queued");
+            });
         let pending_flush = tokio::spawn({
             let s = zero_sink.clone();
             async move { s.flush().await }
@@ -1914,9 +1894,6 @@ mod tests {
             (0, 1)
         );
 
-        // 5. Even if the worker runtime is still alive but unpolled when zero-timeout `shutdown()`
-        // returns, both pre-shutdown and post-shutdown `flush()` calls resolve promptly with
-        // `false` rather than hanging.
         let (unpolled_sink_tx, unpolled_sink_rx) = std::sync::mpsc::channel();
         let (release_rt_tx, release_rt_rx) = std::sync::mpsc::channel();
         let rt_thread = std::thread::spawn(move || {
@@ -1931,10 +1908,13 @@ mod tests {
                     .shutdown_drain_timeout(Duration::ZERO),
             )
             .unwrap();
-            {
-                let _em = Emitter::new(sink.clone()).attach();
-                observe::info!("unpolled.alive.queued");
-            }
+            Emitter::builder()
+                .logs(Level::Debug, sink.clone())
+                .build()
+                .context()
+                .run(|| {
+                    observe::info!("unpolled.alive.queued");
+                });
             unpolled_sink_tx.send(sink).unwrap();
             let _ = release_rt_rx.recv();
             drop(rt);
@@ -1971,10 +1951,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diagnostics_cannot_displace_business_events() {
+        let (addr, server) = spawn_server(1, |_, _, payload, stream| {
+            let batch = proto::ExportLogsServiceRequest::decode(payload.as_slice()).unwrap();
+            let records = &batch.resource_logs[0].scope_logs[0].log_records;
+            assert_eq!(records.len(), 100);
+            for (idx, bytes) in records.iter().enumerate() {
+                let record = proto::LogRecord::decode(bytes.as_slice()).unwrap();
+                assert_eq!(record.event_name, "query.finished");
+                assert_eq!(record.severity_number, 0);
+                assert_eq!(
+                    record.attributes,
+                    vec![proto::KeyValue::string(
+                        "outcome",
+                        if idx == 99 { "failed" } else { "ok" }
+                    )]
+                );
+            }
+            stream.write_all(OK_PROTO_RESP).unwrap();
+        });
+        let sink = OtlpSink::spawn(
+            OtlpSinkConfig::new(format!("http://{addr}"))
+                .max_queue_events(100)
+                .max_batch_events(1024)
+                .push_interval(Duration::from_secs(60)),
+        )
+        .unwrap();
+        let emitter = Emitter::builder()
+            .events(sink.clone())
+            .logs(Level::Warn, sink.clone())
+            .build();
+        emitter.context().run(|| {
+            for n in 1..=1000 {
+                let outcome = if n % 100 == 0 { "failed" } else { "ok" };
+                observe::event!("query.finished", outcome);
+            }
+            observe::error!("diagnostic");
+        });
+        assert!(sink.flush().await);
+        sink.shutdown().await;
+        server.join().unwrap();
+        assert_eq!((sink.stats().delivered, sink.stats().dropped), (100, 901));
+    }
+
+    #[tokio::test]
     async fn test_oversize_error_does_not_evict_healthy_info_and_capacity_is_accounted() {
-        // 1. Oversize Errors (long message, negative int array `[-1i64; 32]`, or huge baggage)
-        // must fail foreground capture before touching the queue, preserving and delivering a
-        // queued healthy Info event when `max_queue_events == 1`.
         let (addr, server) = spawn_server(1, move |_, _, _, stream| {
             stream.write_all(OK_PROTO_RESP).unwrap();
         });
@@ -1989,31 +2010,34 @@ mod tests {
                 .on_error(move |msg| errors_c.lock().unwrap().push(msg.to_owned())),
         )
         .unwrap();
-        {
-            let _em = Emitter::new(sink.clone()).attach();
-            observe::info!("healthy.info");
-            observe::error!("oversize.msg", message = "x".repeat(260));
-            let neg_vals = [-1i64; 32];
-            observe::error!("oversize.neg_i64", values = &neg_vals[..]);
-            {
-                let _bag = observe::attach_baggage(
-                    observe::Baggage::new().with("huge_bag", "b".repeat(260)),
+        Emitter::builder()
+            .logs(Level::Debug, sink.clone())
+            .build()
+            .context()
+            .run(|| {
+                observe::info!("healthy.info");
+                observe::error!(
+                    "rpc.failed",
+                    error = serde_json::json!({"message":"x".repeat(125),"code":500}),
+                    callsite = serde_json::json!({"file":"src/main.rs","line":126}),
                 );
-                observe::error!("oversize.baggage");
-            }
-        }
+                observe::error!("oversize.msg", message = "x".repeat(260));
+                let neg_vals = [-1i64; 32];
+                observe::error!("oversize.neg_i64", values = &neg_vals[..]);
+                Context::current()
+                    .with("huge", "b".repeat(260))
+                    .run(|| observe::error!("oversize.context"));
+            });
         assert_eq!(sink.stats().queued_events, 1);
-        assert_eq!(sink.stats().dropped, 3);
+        assert_eq!(sink.stats().dropped, 4);
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(errors.lock().unwrap().len(), 3);
+        assert_eq!(errors.lock().unwrap().len(), 4);
         assert_eq!(sink.stats().queued_events, 1);
         sink.shutdown().await;
         server.join().unwrap();
         assert_eq!(sink.stats().delivered, 1);
-        assert_eq!(sink.stats().dropped, 3);
+        assert_eq!(sink.stats().dropped, 4);
 
-        // 2. Queue byte accounting includes retained `frame.capacity()`, preventing 10 events from
-        // exceeding a 1,000-byte queue budget.
         let budgeted = OtlpSink::spawn(
             OtlpSinkConfig::new("http://127.0.0.1:4318")
                 .compression(Compression::None)
@@ -2022,12 +2046,15 @@ mod tests {
                 .shutdown_drain_timeout(Duration::ZERO),
         )
         .unwrap();
-        {
-            let _em = Emitter::new(budgeted.clone()).attach();
-            for _ in 0..10 {
-                observe::info!("a.b");
-            }
-        }
+        Emitter::builder()
+            .logs(Level::Debug, budgeted.clone())
+            .build()
+            .context()
+            .run(|| {
+                for _ in 0..10 {
+                    observe::info!("a.b");
+                }
+            });
         let stats = budgeted.stats();
         assert!(stats.queued_bytes <= 1_000);
         assert!(
@@ -2049,11 +2076,8 @@ mod tests {
             let blocker = tokio::task::spawn_blocking(move || {
                 let _ = rx.recv_timeout(Duration::from_secs(2));
             });
-            // Let the blocker occupy the sole blocking thread.
             tokio::time::sleep(Duration::from_millis(10)).await;
 
-            // 1. Normal `flush()` without shutdown must not hang past `request_timeout` when the
-            // blocking pool is saturated.
             let flush_sink = OtlpSink::spawn(
                 OtlpSinkConfig::new("http://127.0.0.1:4318")
                     .max_batch_events(1)
@@ -2062,17 +2086,15 @@ mod tests {
                     .on_error(|_| {}),
             )
             .unwrap();
-            {
-                let _em = Emitter::new(flush_sink.clone()).attach();
+            Emitter::builder().logs(Level::Debug, flush_sink.clone()).build().context().run(|| {
                 observe::info!("big.gzip.flush", payload = "x".repeat(8_192));
-            }
+            });
             tokio::time::timeout(Duration::from_millis(250), flush_sink.flush())
                 .await
                 .expect("normal flush must time out gzip compression instead of hanging");
             assert_eq!(flush_sink.stats().dropped, 1);
             flush_sink.shutdown().await;
 
-            // 2. Dropping a sink mid-compression exits within `shutdown_drain_timeout`.
             let sentinel = Arc::new(());
             let weak = Arc::downgrade(&sentinel);
             let sink = OtlpSink::spawn(
@@ -2084,10 +2106,9 @@ mod tests {
                     }),
             )
             .unwrap();
-            {
-                let _em = Emitter::new(sink.clone()).attach();
+            Emitter::builder().logs(Level::Debug, sink.clone()).build().context().run(|| {
                 observe::info!("big.gzip", payload = "x".repeat(8_192));
-            }
+            });
             tokio::time::sleep(Duration::from_millis(15)).await;
             drop(sink);
             tokio::time::sleep(Duration::from_millis(80)).await;

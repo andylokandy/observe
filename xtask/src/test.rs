@@ -33,10 +33,10 @@ impl CommandTest {
             "baggage",
             "observe",
             "observe-log",
-            "observe-macros",
             "observe-otel",
             "observe-snapshot",
             "observe-tracing",
+            "observe-w3c",
         ] {
             run_command(make_package_no_default_test_cmd(pkg, self.no_capture));
         }

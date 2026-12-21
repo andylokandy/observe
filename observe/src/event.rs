@@ -12,141 +12,146 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
-use baggage::Baggage;
 use serde::Deserialize;
-use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
-use serde::de;
-use serde::ser::SerializeStruct as _;
+use serde::ser::SerializeMap as _;
 
-use crate::owned::OwnedEvent;
-use crate::resource::Resource;
-use crate::timestamp::Timestamp;
-use crate::value::BodySlice;
-use crate::value::Value;
+use crate::Timestamp;
 
-/// Standard four-level severity scale for [`Event`] records.
-///
-/// Ordered from most severe (`Error`) to most verbose (`Debug`), so a filter with `max_level`
-/// accepts `level <= max_level`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
-    Error = 1,
-    Warn = 2,
-    Info = 3,
-    Debug = 4,
-}
-
-impl Level {
-    /// Returns the canonical lowercase wire representation (`"error"`, `"warn"`, `"info"`,
-    /// `"debug"`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Error => "error",
-            Self::Warn => "warn",
-            Self::Info => "info",
-            Self::Debug => "debug",
-        }
-    }
-
-    /// Parses a case-insensitive level name (`"error"`, `"warn"`, `"info"`, `"debug"`, accepting
-    /// `"fatal"`/`"critical"` as `"error"`, `"warning"` as `"warn"`, and `"trace"` as `"debug"`).
-    pub fn parse(raw: &str) -> Option<Self> {
-        if raw.eq_ignore_ascii_case("error")
-            || raw.eq_ignore_ascii_case("fatal")
-            || raw.eq_ignore_ascii_case("critical")
-        {
-            Some(Self::Error)
-        } else if raw.eq_ignore_ascii_case("warn") || raw.eq_ignore_ascii_case("warning") {
-            Some(Self::Warn)
-        } else if raw.eq_ignore_ascii_case("info") {
-            Some(Self::Info)
-        } else if raw.eq_ignore_ascii_case("debug") || raw.eq_ignore_ascii_case("trace") {
-            Some(Self::Debug)
-        } else {
-            None
-        }
-    }
+    Error,
+    Warn,
+    Info,
+    Debug,
 }
 
 impl fmt::Display for Level {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        })
     }
 }
 
-impl Serialize for Level {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Attributes(Arc<BTreeMap<Arc<str>, Arc<str>>>);
+
+impl Attributes {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(AsRef::as_ref)
     }
-}
 
-impl<'de> Deserialize<'de> for Level {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct LevelVisitor;
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        self.0.iter().map(|(k, v)| (k.as_ref(), v.as_ref()))
+    }
 
-        impl de::Visitor<'_> for LevelVisitor {
-            type Value = Level;
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("one of error, warn, info, debug")
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn insert(&mut self, key: &str, value: impl fmt::Display) {
+        Arc::make_mut(&mut self.0).insert(key.into(), value.to_string().into());
+    }
+
+    pub(crate) fn child(&mut self, id: impl fmt::Display) {
+        let fields = Arc::make_mut(&mut self.0);
+        match fields.insert("op_id".into(), id.to_string().into()) {
+            Some(parent) => {
+                fields.insert("parent_id".into(), parent);
             }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Level::parse(v)
-                    .ok_or_else(|| E::unknown_variant(v, &["error", "warn", "info", "debug"]))
+            None => {
+                fields.remove("parent_id");
             }
         }
-
-        deserializer.deserialize_str(LevelVisitor)
     }
 }
 
-/// Borrowed, immutable discrete observability event with 6 orthogonal fields:
-/// `(ts, level, name, resource, baggage, body)`.
-///
-/// Constructed directly on the stack during macro emission with zero heap allocation on scalar,
-/// string, formatted, array, and object fields, and serializes directly to the canonical 6-field
-/// RFC 8259 JSON envelope.
-#[derive(Debug, Clone, Copy)]
-pub struct Event<'a> {
-    pub ts: Timestamp,
-    pub level: Level,
-    pub name: &'a str,
-    pub resource: &'a Resource,
-    pub baggage: &'a Baggage,
-    pub body: &'a [(&'a str, Value<'a>)],
-}
+pub type Value<'a> = &'a dyn erased_serde::Serialize;
 
-impl<'a> Event<'a> {
-    /// Looks up the value associated with `key` in `self.body` (last-write-wins).
-    #[inline]
-    pub fn field(&self, key: &str) -> Option<Value<'a>> {
-        self.body
+#[derive(Clone, Copy, Default)]
+pub struct Fields<'a>(pub &'a [(&'a str, Value<'a>)]);
+
+impl<'a> Fields<'a> {
+    pub fn get(self, key: &str) -> Option<Value<'a>> {
+        self.0
             .iter()
             .rev()
             .find(|(k, _)| *k == key)
             .map(|(_, v)| *v)
     }
 
-    /// Captures this borrowed [`Event`] into a standalone [`OwnedEvent`].
-    pub fn to_owned(&self) -> OwnedEvent {
-        OwnedEvent::from_event(self)
+    pub fn iter(self) -> impl ExactSizeIterator<Item = (&'a str, Value<'a>)> {
+        self.0.iter().copied()
+    }
+
+    pub fn len(self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0.is_empty()
     }
 }
 
-impl Serialize for Event<'_> {
+impl Serialize for Fields<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("Event", 6)?;
-        state.serialize_field("ts", &self.ts)?;
-        state.serialize_field("level", &self.level)?;
-        state.serialize_field("name", self.name)?;
-        state.serialize_field("resource", self.resource)?;
-        state.serialize_field("baggage", self.baggage)?;
-        state.serialize_field("body", &BodySlice(self.body))?;
-        state.end()
+        let mut map = serializer.serialize_map(Some(self.len()))?;
+        for (key, value) in self.iter() {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
     }
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct Event<'a> {
+    pub ts: Timestamp,
+    pub name: &'a str,
+    pub level: Option<Level>,
+    pub resource: &'a Attributes,
+    pub context: &'a Attributes,
+    pub body: Fields<'a>,
+}
+
+impl Event<'_> {
+    pub fn to_owned(&self) -> OwnedEvent {
+        let mut body = serde_json::Map::new();
+        for (key, value) in self.body.iter() {
+            let value = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+            body.insert(key.to_owned(), value);
+        }
+        OwnedEvent {
+            ts: self.ts,
+            name: self.name.to_owned(),
+            level: self.level,
+            resource: self.resource.clone(),
+            context: self.context.clone(),
+            body,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedEvent {
+    pub ts: Timestamp,
+    pub name: String,
+    pub level: Option<Level>,
+    pub resource: Attributes,
+    pub context: Attributes,
+    pub body: serde_json::Map<String, serde_json::Value>,
 }

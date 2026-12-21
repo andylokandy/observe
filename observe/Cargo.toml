@@ -13,8 +13,8 @@
 # limitations under the License.
 
 [package]
-description = "Minimal single-track causal observability library built on discrete structured events and W3C Baggage."
-keywords = ["observability", "logging", "telemetry", "baggage", "events"]
+description = "Structured events, diagnostics and scoped context for Rust."
+keywords = ["observability", "logging", "telemetry", "events"]
 name = "observe"
 version = "0.1.0"
 
@@ -26,16 +26,14 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-arc-swap = { workspace = true }
-baggage = { workspace = true, features = ["serde"] }
 erased-serde = { workspace = true }
-observe-macros = { workspace = true }
+jiff = { workspace = true }
 pin-project-lite = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 
 [lints]
 workspace = true

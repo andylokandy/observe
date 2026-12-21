@@ -18,10 +18,10 @@ members = [
   "examples",
   "observe",
   "observe-log",
-  "observe-macros",
   "observe-otel",
   "observe-snapshot",
   "observe-tracing",
+  "observe-w3c",
   "xtask",
 ]
 resolver = "3"
@@ -39,13 +39,12 @@ rust-version = "1.91.0"
 baggage = { version = "0.1.0", path = "baggage" }
 observe = { version = "0.1.0", path = "observe" }
 observe-log = { version = "0.1.0", path = "observe-log" }
-observe-macros = { version = "0.1.0", path = "observe-macros" }
 observe-otel = { version = "0.1.0", path = "observe-otel" }
 observe-snapshot = { version = "0.1.0", path = "observe-snapshot" }
 observe-tracing = { version = "0.1.0", path = "observe-tracing" }
+observe-w3c = { version = "0.1.0", path = "observe-w3c" }
 
 # Crates.io dependencies
-arc-swap = { version = "1.9.5" }
 cargo_metadata = { version = "0.23.1" }
 clap = { version = "4.6.0", features = ["derive"] }
 erased-serde = { version = "0.4.12", default-features = false, features = [
@@ -55,6 +54,10 @@ flate2 = { version = "1.1.10", default-features = false, features = [
   "rust_backend",
 ] }
 httpdate = { version = "1.0.4" }
+jiff = { version = "0.2.46", default-features = false, features = [
+  "serde",
+  "std",
+] }
 log = { version = "0.4.35", default-features = false }
 pin-project-lite = { version = "0.2.19" }
 prost = { version = "0.14.1", default-features = false, features = [

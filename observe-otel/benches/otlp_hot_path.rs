@@ -12,22 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Foreground producer latency benchmarks for [`observe_otel::OtlpSink`], covering normal
-//! capture+enqueue, saturated queue fast-reject, oversize rejection, and multi-producer
-//! contention (`1`, `4`, `16` threads).
-//!
-//! Run with:
-//! ```shell
-//! cargo bench -p observe-otel --bench otlp_hot_path
-//! ```
-
 use std::hint::black_box;
 use std::time::Duration;
 use std::time::Instant;
 
-use observe::Baggage;
 use observe::Emitter;
-use observe::attach_baggage;
+use observe::Level;
 use observe_otel::Compression;
 use observe_otel::OtlpSink;
 use observe_otel::OtlpSinkConfig;
@@ -54,10 +44,13 @@ fn bench_concurrent_producers(rt: &tokio::runtime::Handle, threads: usize, iters
             .shutdown_drain_timeout(Duration::ZERO),
     )
     .expect("spawn OtlpSink");
-    let emitter = Emitter::new(sink.clone())
-        .with_resource("service", "bench")
-        .with_resource("instance_id", "bench-0");
-    let bag = Baggage::new()
+    let emitter = Emitter::builder()
+        .resource("service", "bench")
+        .resource("instance_id", "bench-0")
+        .events(sink.clone())
+        .build();
+    let context = emitter
+        .context()
         .with("tenant_id", "acme")
         .with("request_id", "req-bench-1")
         .with("trace_id", "4bf92f3577b34da6a3ce929d0e0e4736");
@@ -67,23 +60,22 @@ fn bench_concurrent_producers(rt: &tokio::runtime::Handle, threads: usize, iters
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
-            let em = emitter.clone();
-            let b = bag.clone();
+            let context = context.clone();
             handles.push(s.spawn(move || {
-                let _em = em.attach();
-                let _bag = attach_baggage(b);
-                let mut local = Vec::with_capacity(iters);
-                for i in 0..iters {
-                    let t0 = Instant::now();
-                    observe::info!(
-                        "checkout.finished",
-                        status = black_box(200u16),
-                        duration_s = black_box(0.018f64),
-                        seq = black_box(i as u64),
-                    );
-                    local.push(t0.elapsed().as_nanos() as u64);
-                }
-                local
+                context.run(|| {
+                    let mut local = Vec::with_capacity(iters);
+                    for i in 0..iters {
+                        let t0 = Instant::now();
+                        observe::event!(
+                            "checkout.finished",
+                            status = black_box(200u16),
+                            duration_s = black_box(0.018f64),
+                            seq = black_box(i as u64),
+                        );
+                        local.push(t0.elapsed().as_nanos() as u64);
+                    }
+                    local
+                })
             }));
         }
         for h in handles {
@@ -117,12 +109,10 @@ fn main() {
 
     println!("observe-otel foreground producer benchmarks:");
 
-    // 1. Single & multi-producer foreground capture + enqueue latency.
     bench_concurrent_producers(rt.handle(), 1, 50_000);
     bench_concurrent_producers(rt.handle(), 4, 25_000);
     bench_concurrent_producers(rt.handle(), 16, 10_000);
 
-    // 2. Saturated queue fast-reject (no capture work performed).
     {
         let sink = OtlpSink::spawn_on(
             rt.handle(),
@@ -134,21 +124,25 @@ fn main() {
                 .shutdown_drain_timeout(Duration::ZERO),
         )
         .expect("spawn saturated OtlpSink");
-        let _em = Emitter::new(sink.clone()).attach();
-        observe::error!("fill.1");
-        observe::error!("fill.2");
+        let em = Emitter::builder()
+            .events(sink.clone())
+            .logs(Level::Error, sink.clone())
+            .build();
+        em.context().run(|| {
+            observe::error!("fill.1");
+            observe::error!("fill.2");
 
-        let iters = 500_000u64;
-        let t0 = Instant::now();
-        for i in 0..iters {
-            observe::info!("saturated.drop", seq = black_box(i));
-        }
-        let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
-        println!("otlp_saturated_fast_reject          {ns:9.2} ns/op");
+            let iters = 500_000u64;
+            let t0 = Instant::now();
+            for i in 0..iters {
+                observe::event!("saturated.drop", seq = black_box(i));
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+            println!("otlp_saturated_fast_reject          {ns:9.2} ns/op");
+        });
         rt.block_on(sink.shutdown());
     }
 
-    // 3. Oversize payload fast-reject mid-capture (no foreground stderr/callback blocking).
     {
         let sink = OtlpSink::spawn_on(
             rt.handle(),
@@ -160,16 +154,21 @@ fn main() {
                 .on_error(|_| {}),
         )
         .expect("spawn oversize OtlpSink");
-        let _em = Emitter::new(sink.clone()).attach();
-        let big = "x".repeat(64 * 1024);
+        let em = Emitter::builder()
+            .events(sink.clone())
+            .logs(Level::Error, sink.clone())
+            .build();
+        em.context().run(|| {
+            let big = "x".repeat(64 * 1024);
 
-        let iters = 100_000u64;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            observe::info!("oversize.event", payload = black_box(big.as_str()));
-        }
-        let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
-        println!("otlp_oversize_mid_capture_reject    {ns:9.2} ns/op");
+            let iters = 100_000u64;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                observe::event!("oversize.event", payload = black_box(big.as_str()));
+            }
+            let ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+            println!("otlp_oversize_mid_capture_reject    {ns:9.2} ns/op");
+        });
         rt.block_on(sink.shutdown());
     }
 }

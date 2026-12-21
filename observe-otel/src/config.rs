@@ -41,7 +41,6 @@ const MAX_CUSTOM_HEADERS: usize = 1_024;
 
 pub(crate) type ErrorHandler = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Error returned when validating [`OtlpSinkConfig`] or initializing [`crate::OtlpSink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtlpError {
     message: String,
@@ -54,7 +53,6 @@ impl OtlpError {
         }
     }
 
-    /// Returns a human-readable description of the configuration or initialization failure.
     pub fn message(&self) -> &str {
         &self.message
     }
@@ -68,37 +66,22 @@ impl fmt::Display for OtlpError {
 
 impl std::error::Error for OtlpError {}
 
-/// Wire compression applied to OTLP/HTTP batches sent by [`crate::OtlpSink`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Compression {
-    /// Send raw uncompressed payloads.
     None,
-    /// Compress each batch with gzip (`Content-Encoding: gzip`, OTLP/HTTP standard default).
     #[default]
     Gzip,
 }
 
-/// Lock-free delivery and queue health snapshot returned by [`crate::OtlpSink::stats`].
-///
-/// `delivered` and `dropped` count log events across the entire pipeline (including queue
-/// eviction, oversize log rejection, partial collector rejection, failed deliveries, and
-/// shutdown/panic queue abandonment).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OtlpStats {
-    /// Total log events accepted by the OTLP logs collector.
     pub delivered: u64,
-    /// Total log events dropped due to queue overflow, oversize payloads, shutdown closure,
-    /// partial collector rejection, or failed deliveries.
     pub dropped: u64,
-    /// Number of events currently buffered in the in-memory queue.
     pub queued_events: usize,
-    /// Total memory/wire byte footprint currently buffered in the in-memory queue.
     pub queued_bytes: usize,
 }
 
-/// Configuration for [`crate::OtlpSink`] exporting native OTLP/HTTP binary Protobuf
-/// (`application/x-protobuf`) logs (`POST /v1/logs`).
 #[derive(Clone)]
 pub struct OtlpSinkConfig {
     pub(crate) endpoint: String,
@@ -121,14 +104,6 @@ pub struct OtlpSinkConfig {
 }
 
 impl OtlpSinkConfig {
-    /// Creates an [`OtlpSinkConfig`] targeting `endpoint` with `application/x-protobuf`,
-    /// `Compression::Gzip`, 1s periodic flushing, 16,384 events / 16 MiB bounded buffering, 256
-    /// KiB per-event limit, 4 MiB / 2,048-event batch limit, 10s request timeout, 10s shutdown
-    /// drain deadline, and up to 2 OTLP retries.
-    ///
-    /// When `endpoint` is a bare collector origin (empty or `"/"` path without query string),
-    /// `"/v1/logs"` is appended automatically. When `endpoint` specifies a path or query string,
-    /// it is preserved verbatim.
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
@@ -151,25 +126,6 @@ impl OtlpSinkConfig {
         }
     }
 
-    /// Loads configuration from standard OpenTelemetry logs and generic OTLP environment
-    /// variables:
-    /// - `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` (verbatim) or `OTEL_EXPORTER_OTLP_ENDPOINT` (appending
-    ///   `/v1/logs`), defaulting to `http://127.0.0.1:4318/v1/logs`
-    /// - `OTEL_EXPORTER_OTLP_LOGS_HEADERS`, falling back to `OTEL_EXPORTER_OTLP_HEADERS`
-    ///   (`k1=v1,k2=v2`)
-    /// - `OTEL_EXPORTER_OTLP_LOGS_COMPRESSION`, falling back to `OTEL_EXPORTER_OTLP_COMPRESSION`
-    ///   (`gzip` / `none`)
-    /// - `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL`, falling back to `OTEL_EXPORTER_OTLP_PROTOCOL` (must be
-    ///   `http/protobuf` when set)
-    /// - `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT`, falling back to `OTEL_EXPORTER_OTLP_TIMEOUT` (positive
-    ///   integer milliseconds)
-    /// - `OTEL_RESOURCE_ATTRIBUTES` (`k1=v1,k2=v2`) and `OTEL_SERVICE_NAME` (applied as
-    ///   low-priority fallback resource attributes when not set on an event's `Resource`)
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if an environment variable contains an unsupported protocol, compression,
-    /// timeout, or malformed endpoint URL.
     pub fn from_env() -> Result<Self, OtlpError> {
         Self::from_env_with(|key| std::env::var(key).ok())
     }
@@ -220,92 +176,67 @@ impl OtlpSinkConfig {
         Ok(cfg)
     }
 
-    /// Adds an HTTP header sent with every batch request (for example `"Authorization"` with
-    /// `"Bearer <token>"`). `Content-Type` and `Content-Encoding` are reserved by the OTLP
-    /// transport and rejected by [`crate::OtlpSink::spawn`] and [`crate::OtlpSink::spawn_on`].
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
     }
 
-    /// Sets the periodic background flush interval.
     pub fn push_interval(mut self, interval: Duration) -> Self {
         self.push_interval = interval;
         self
     }
 
-    /// Sets the maximum number of buffered events retained before priority eviction.
     pub fn max_queue_events(mut self, max_events: usize) -> Self {
         self.max_queue_events = max_events.max(1);
         self
     }
 
-    /// Sets the maximum memory/wire byte budget retained before priority eviction.
     pub fn max_queue_bytes(mut self, max_bytes: usize) -> Self {
         self.max_queue_bytes = max_bytes.max(1);
         self
     }
 
-    /// Sets the maximum serialized byte size of a single OTLP `LogRecord` before it is rejected
-    /// (defaults to 256 KiB).
     pub fn max_single_event_bytes(mut self, max_bytes: usize) -> Self {
         self.max_single_event_bytes = max_bytes.max(1);
         self
     }
 
-    /// Sets the maximum uncompressed Protobuf payload size of a single OTLP HTTP request batch
-    /// (defaults to 4 MiB). Lower this when exporting through reverse proxies or load balancers
-    /// with stricter request body limits (such as 1 MiB ingress limits).
     pub fn max_batch_bytes(mut self, max_bytes: usize) -> Self {
         self.max_batch_bytes = max_bytes.max(1);
         self
     }
 
-    /// Sets the maximum number of events assembled into one OTLP HTTP batch (defaults to 2,048).
     pub fn max_batch_events(mut self, max_events: usize) -> Self {
         self.max_batch_events = max_events.max(1);
         self
     }
 
-    /// Sets the per-request HTTP timeout (defaults to 10s).
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout.max(Duration::from_millis(1));
         self.explicit_request_timeout = true;
         self
     }
 
-    /// Sets the wall-clock deadline enforced when draining buffered events during shutdown
-    /// (defaults to 10s).
     pub fn shutdown_drain_timeout(mut self, timeout: Duration) -> Self {
         self.shutdown_drain_timeout = timeout;
         self
     }
 
-    /// Sets batch wire compression (`Compression::Gzip` by default, or `Compression::None`).
     pub fn compression(mut self, compression: Compression) -> Self {
         self.compression = compression;
         self
     }
 
-    /// Sets the maximum number of retries for OTLP retryable delivery failures (`408`, `429`,
-    /// `502`, `503`, `504`, or transport errors).
     pub fn max_retries(mut self, max_retries: usize) -> Self {
         self.max_retries = max_retries;
         self
     }
 
-    /// Supplies a custom [`reqwest::Client`] (for example custom CA certificates, mTLS identities,
-    /// proxies, or custom timeouts).
     pub fn client(mut self, client: Client) -> Self {
         self.client = Some(client);
         self
     }
 
-    /// Sets an error callback invoked on delivery, partial rejection, compression, or flush
-    /// failures (executed synchronously with [`observe::Emitter::noop`] attached so direct
-    /// emissions cannot re-enter this sink; callbacks should be lightweight and non-blocking, and
-    /// if a callback spawns its own detached threads or blocking tasks, those tasks are
-    /// responsible for propagating [`observe::Emitter::noop`]).
     pub fn on_error(mut self, handler: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.on_error = Some(Arc::new(handler));
         self
@@ -340,8 +271,6 @@ impl fmt::Debug for OtlpSinkConfig {
     }
 }
 
-/// Validates an HTTP/HTTPS OTLP endpoint URL, rejecting embedded credentials and fragments while
-/// allowing query parameters (which are redacted in `Debug` output and error diagnostics).
 pub(crate) fn validate_endpoint(endpoint: &str) -> Result<String, String> {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() {
@@ -711,7 +640,6 @@ mod tests {
         assert!(parse_otel_timeout_ms("0").is_err());
         assert!(parse_otel_timeout_ms("abc").is_err());
 
-        // `OTEL_SERVICE_NAME` overrides `service.name` in `OTEL_RESOURCE_ATTRIBUTES`.
         assert_eq!(
             parse_otel_resource_env(
                 Some("service.name=old,deployment.environment=prod,env=a,env=b"),
@@ -724,8 +652,6 @@ mod tests {
             ]
         );
 
-        // `OTEL_EXPORTER_OTLP_LOGS_*` overrides invalid generic `OTEL_EXPORTER_OTLP_*`, and any
-        // `OTEL_EXPORTER_OTLP_METRICS_*` variables are completely ignored.
         let cfg = OtlpSinkConfig::from_env_with(|key| match key {
             "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" => Some("http://127.0.0.1:4318/v1/logs".to_owned()),
             "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("ftp://invalid-generic-base".to_owned()),
@@ -764,7 +690,6 @@ mod tests {
             ]
         );
 
-        // Fallback to generic `OTEL_EXPORTER_OTLP_*` when `OTEL_EXPORTER_OTLP_LOGS_*` is unset.
         let fallback_cfg = OtlpSinkConfig::from_env_with(|key| match key {
             "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("http://127.0.0.1:4318".to_owned()),
             "OTEL_EXPORTER_OTLP_HEADERS" => Some("X-Generic=1".to_owned()),
@@ -783,8 +708,6 @@ mod tests {
         assert_eq!(fallback_cfg.request_timeout, Duration::from_millis(4000));
         assert!(fallback_cfg.explicit_request_timeout);
 
-        // Excess headers exceeding `MAX_CUSTOM_HEADERS` return `Err` cleanly with ample headroom
-        // for transport headers added by `reqwest` / `http::HeaderMap`.
         let mut max_ok_headers = Vec::with_capacity(MAX_CUSTOM_HEADERS);
         for idx in 0..MAX_CUSTOM_HEADERS {
             max_ok_headers.push((format!("x-hdr-{idx}"), "1".to_owned()));

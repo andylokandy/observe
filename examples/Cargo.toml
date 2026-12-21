@@ -28,9 +28,17 @@ observe-log = { workspace = true }
 observe-otel = { workspace = true }
 observe-snapshot = { workspace = true }
 observe-tracing = { workspace = true }
-serde = { workspace = true }
+observe-w3c = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt",
+  "time",
+] }
 tracing = { workspace = true }
 
 [[example]]

@@ -12,252 +12,131 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! End-to-end OpenTelemetry OTLP/HTTP binary Protobuf (`POST /v1/logs`) batch export with
-//! [`Compression::Gzip`] against a local TCP collector stub.
-//!
-//! Run with:
-//! ```shell
-//! cargo run --example otlp_collector
-//! ```
-
 use std::io::Read as _;
-use std::io::Write as _;
-use std::net::TcpListener;
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
-use observe::Baggage;
 use observe::Emitter;
-use observe::attach_baggage;
+use observe::Level;
+use observe::MemorySink;
 use observe_otel::Compression;
 use observe_otel::OtlpSink;
 use observe_otel::OtlpSinkConfig;
+use observe_tracing::TracingBridge;
+use observe_w3c::Propagator;
+use prost::Message;
+use tokio::io::AsyncBufReadExt as _;
+use tokio::io::AsyncReadExt as _;
+use tokio::io::AsyncWriteExt as _;
+use tokio::io::BufReader;
+use tokio::net::TcpListener;
 
-fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
-    let mut out = 0u64;
-    let mut shift = 0u32;
+#[derive(Message)]
+struct Request {
+    #[prost(message, repeated, tag = "1")]
+    resources: Vec<ResourceLogs>,
+}
+
+#[derive(Message)]
+struct ResourceLogs {
+    #[prost(message, repeated, tag = "2")]
+    scopes: Vec<ScopeLogs>,
+}
+
+#[derive(Message)]
+struct ScopeLogs {
+    #[prost(message, repeated, tag = "2")]
+    records: Vec<Record>,
+}
+
+#[derive(Message)]
+struct Record {
+    #[prost(string, tag = "3")]
+    severity: String,
+    #[prost(bytes = "vec", tag = "9")]
+    trace_id: Vec<u8>,
+    #[prost(string, tag = "12")]
+    name: String,
+}
+
+async fn collect(listener: TcpListener) -> Vec<Record> {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut io = BufReader::new(stream);
+    let mut line = String::new();
+    io.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("POST /v1/logs "));
+    let mut size = None;
     loop {
-        let b = buf[*pos];
-        *pos += 1;
-        out |= u64::from(b & 0x7f) << shift;
-        if b & 0x80 == 0 {
-            return out;
+        line.clear();
+        assert!(io.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
+            break;
         }
-        shift += 7;
-    }
-}
-
-fn decode_fields(buf: &[u8]) -> Vec<(u32, u8, &[u8])> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < buf.len() {
-        let tag = read_varint(buf, &mut pos);
-        let field = (tag >> 3) as u32;
-        let wt = (tag & 0x07) as u8;
-        match wt {
-            0 => {
-                let start = pos;
-                let _ = read_varint(buf, &mut pos);
-                out.push((field, wt, &buf[start..pos]));
-            }
-            1 => {
-                out.push((field, wt, &buf[pos..pos + 8]));
-                pos += 8;
-            }
-            2 => {
-                let len = read_varint(buf, &mut pos) as usize;
-                out.push((field, wt, &buf[pos..pos + len]));
-                pos += len;
-            }
-            5 => {
-                out.push((field, wt, &buf[pos..pos + 4]));
-                pos += 4;
-            }
-            other => panic!("unexpected protobuf wire type {other}"),
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            size = Some(value.trim().parse::<usize>().unwrap());
         }
     }
-    out
-}
-
-fn format_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn header_value<'a>(headers: &'a str, target: &str) -> Option<&'a str> {
-    headers.lines().find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(target).then(|| v.trim())
-    })
+    let mut compressed = vec![0; size.unwrap()];
+    io.read_exact(&mut compressed).await.unwrap();
+    let mut raw = Vec::new();
+    GzDecoder::new(&compressed[..])
+        .read_to_end(&mut raw)
+        .unwrap();
+    let mut request = Request::decode(raw.as_slice()).unwrap();
+    io.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(6)).await;
+    io.get_mut().write_all(b"0\r\n\r\n").await.unwrap();
+    let records = std::mem::take(&mut request.resources[0].scopes[0].records);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    records
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local OTLP collector");
+    TracingBridge::new()
+        .with_max_level(Level::Debug)
+        .install()
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
-    let collector = std::thread::spawn(move || {
-        // Expect 1 gzip-compressed `POST /v1/logs` OTLP Protobuf batch containing 3 causal
-        // `ingest.batch_finished` events and 1 `ingest.snapshot` periodic snapshot event.
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let header_end = loop {
-            let n = stream.read(&mut tmp).unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-        let request_line = headers.lines().next().unwrap_or("");
-        assert!(
-            request_line.starts_with("POST /v1/logs "),
-            "unexpected OTLP request: {request_line}"
-        );
-        assert_eq!(
-            header_value(&headers, "content-type"),
-            Some("application/x-protobuf")
-        );
-        assert_eq!(header_value(&headers, "content-encoding"), Some("gzip"));
-        assert_eq!(
-            header_value(&headers, "authorization"),
-            Some("Bearer demo-token")
-        );
-
-        let content_length: usize = header_value(&headers, "content-length")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        while buf.len() - header_end < content_length {
-            let n = stream.read(&mut tmp).unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-        }
-
-        let compressed = &buf[header_end..header_end + content_length];
-        let mut dec = GzDecoder::new(compressed);
-        let mut raw = Vec::new();
-        dec.read_to_end(&mut raw).expect("decode gzip OTLP batch");
-
-        let top = decode_fields(&raw);
-        let rl = decode_fields(top[0].2);
-        let sl = decode_fields(rl.iter().find(|f| f.0 == 2).unwrap().2);
-        let records: Vec<_> = sl.iter().filter(|f| f.0 == 2).collect();
-        println!(
-            "OTLP /v1/logs accepted {} log record(s) ({} bytes gzip vs {} bytes Protobuf)",
-            records.len(),
-            compressed.len(),
-            raw.len(),
-        );
-        assert_eq!(records.len(), 4);
-
-        let mut decoded_names = Vec::with_capacity(records.len());
-        for (idx, rec) in records.into_iter().enumerate() {
-            let fields = decode_fields(rec.2);
-            let sev = fields
-                .iter()
-                .find(|f| f.0 == 3)
-                .map_or("-", |f| std::str::from_utf8(f.2).unwrap());
-            let name = fields
-                .iter()
-                .find(|f| f.0 == 12)
-                .map_or("-", |f| std::str::from_utf8(f.2).unwrap());
-            let flags = fields
-                .iter()
-                .find(|f| f.0 == 8)
-                .map_or(0, |f| u32::from_le_bytes(f.2.try_into().unwrap()));
-            let trace_id = fields
-                .iter()
-                .find(|f| f.0 == 9)
-                .map_or_else(|| "-".to_owned(), |f| format_hex(f.2));
-            let body = fields
-                .iter()
-                .find(|f| f.0 == 5)
-                .and_then(|f| decode_fields(f.2).into_iter().find(|a| a.0 == 1))
-                .map_or("-", |f| std::str::from_utf8(f.2).unwrap());
-            let attr_count = fields.iter().filter(|f| f.0 == 6).count();
-            println!(
-                "  [{sev}] {name} flags={flags} trace_id={trace_id} body={body:?} attrs={attr_count}"
-            );
-
-            if idx < 3 {
-                assert_eq!(name, "ingest.batch_finished");
-                assert_eq!(flags, 0);
-                assert_eq!(trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
-            } else {
-                assert_eq!(name, "ingest.snapshot");
-                assert_eq!(flags, 0);
-                assert_eq!(trace_id, "-");
-                assert_eq!(attr_count, 5);
-            }
-            decoded_names.push(name.to_owned());
-        }
-        assert_eq!(
-            decoded_names,
-            vec![
-                "ingest.batch_finished",
-                "ingest.batch_finished",
-                "ingest.batch_finished",
-                "ingest.snapshot",
-            ]
-        );
-
-        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        stream.write_all(resp.as_bytes()).unwrap();
-        stream.flush().unwrap();
-    });
-
-    let cfg = OtlpSinkConfig::new(format!("http://{addr}"))
-        .header("Authorization", "Bearer demo-token")
+    let collector = tokio::spawn(collect(listener));
+    let config = OtlpSinkConfig::new(format!("http://{addr}"))
         .compression(Compression::Gzip)
-        .push_interval(Duration::from_secs(60));
-    println!("Configured sink: {cfg:?}");
-
-    let sink = OtlpSink::spawn(cfg).expect("init OtlpSink");
-    let emitter = Emitter::new(sink.clone())
-        .with_resource("service", "ingestor")
-        .with_resource("instance_id", "edge-0");
-    {
-        let _em = emitter.attach();
-        let tp =
-            observe::TraceParent::parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-                .expect("valid W3C traceparent");
-        let _bag = attach_baggage(
-            Baggage::new()
-                .with("tenant_id", "acme")
-                .with("request_id", "req-otlp-1")
-                .with("trace_id", tp.trace_id()),
-        );
-        for batch in 0..3u64 {
-            let duration_s = 0.005 + (batch as f64) * 0.003;
-            observe::info!(
-                "ingest.batch_finished",
-                batch = batch,
-                rows = 1_000u64,
-                duration_s = duration_s,
-                message = format_args!("ingested batch {batch}"),
-            );
-        }
-
-        // Periodic component snapshot event carrying window deltas alongside `elapsed_s`, emitted
-        // inside `emitter.scope()` for guaranteed `Baggage` isolation.
-        {
-            let _snap_scope = emitter.scope().attach();
-            observe::info!(
-                "ingest.snapshot",
-                op = "write",
-                elapsed_s = 1.0f64,
-                batches = 3u64,
-                rows = 3_000u64,
-                tx_bytes = 12_288u64,
-            );
-        }
-    }
-
-    assert!(sink.flush().await);
+        .max_retries(0)
+        .request_timeout(Duration::from_secs(3));
+    let sink = OtlpSink::spawn(config).unwrap();
+    let diagnostics = MemorySink::new();
+    let emitter = Emitter::builder()
+        .resource("service", "ingest")
+        .events(sink.clone())
+        .logs(Level::Debug, (diagnostics.clone(), sink.clone()))
+        .build();
+    let request = Propagator::default().with_trace_context().extract(
+        &emitter.context(),
+        [],
+        Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+    );
+    request
+        .bind(async {
+            tracing::debug!(name: "ingest.plan", batches = 1u64);
+            observe::event!("ingest.finished", outcome = "ok", rows = 1_000u64);
+            assert!(sink.flush().await);
+        })
+        .await;
+    let records = tokio::time::timeout(Duration::from_secs(3), collector)
+        .await
+        .unwrap()
+        .unwrap();
     sink.shutdown().await;
-    collector.join().unwrap();
-    let stats = sink.stats();
-    assert_eq!(stats.delivered, 4);
-    assert_eq!(stats.dropped, 0);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].name, "ingest.plan");
+    assert_eq!(records[0].severity, "DEBUG");
+    assert_eq!(records[1].name, "ingest.finished");
+    assert_eq!(records[1].severity, "");
+    assert_eq!(records[1].trace_id.len(), 16);
+    assert_eq!(diagnostics.take().len(), 1);
+    assert_eq!((sink.stats().delivered, sink.stats().dropped), (2, 0));
+    for record in records {
+        println!("{record:?}");
+    }
 }
