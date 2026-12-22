@@ -1,17 +1,3 @@
-// Copyright 2026 andylokandy
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -327,9 +313,6 @@ fn resolve_env_endpoint(
     let logs_raw = logs_endpoint.map(str::trim).filter(|s| !s.is_empty());
     let base_raw = base_endpoint.map(str::trim).filter(|s| !s.is_empty());
 
-    // Per OTel OTLP/HTTP spec, signal-specific `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is preserved
-    // verbatim while generic `OTEL_EXPORTER_OTLP_ENDPOINT` appends `/v1/logs`. Only validate the
-    // generic endpoint when logs actually falls back to it.
     if let Some(raw) = logs_raw {
         validate_endpoint(raw)
     } else if let Some(raw) = base_raw {

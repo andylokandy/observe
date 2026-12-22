@@ -1,17 +1,3 @@
-// Copyright 2026 andylokandy
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 use observe::Attributes;
 use observe::Level;
 use observe::Timestamp;
@@ -356,8 +342,6 @@ pub(crate) fn promoted_trace_context(
     context: &Attributes,
 ) -> (Option<&str>, Option<&str>, Option<u8>) {
     let trace_id = context.get(TRACE_ID_KEY).filter(|id| is_valid_trace_id(id));
-    // Per OTel Logs Data Model, promote `span_id` and W3C `flags` only when accompanied by a valid
-    // `trace_id`.
     let span_id = trace_id.and_then(|_| context.get(SPAN_ID_KEY).filter(|id| is_valid_span_id(id)));
     let trace_flags =
         trace_id.and_then(|_| context.get(TRACE_FLAGS_KEY).and_then(parse_trace_flags));
@@ -381,7 +365,6 @@ pub(crate) fn skip_context_attr(
 
 pub(crate) fn clamp_timestamp_nanos(ts: Timestamp) -> u64 {
     let raw_nanos = ts.as_nanosecond();
-    // OTLP `time_unix_nano` is `fixed64` (`0..=u64::MAX`); clamp out-of-range timestamps.
     u64::try_from(raw_nanos).unwrap_or(if raw_nanos < 0 { 0 } else { u64::MAX })
 }
 

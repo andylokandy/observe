@@ -1,17 +1,3 @@
-// Copyright 2026 andylokandy
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 use std::borrow::Cow;
 
 use crate::baggage::Baggage;
@@ -79,7 +65,6 @@ pub(crate) fn decode<'a>(headers: impl IntoIterator<Item = &'a str>) -> Baggage 
             if consumed_bytes >= MAX_BAGGAGE_BYTES {
                 break;
             }
-            // Charge 1 virtual comma separating consecutive HTTP `baggage` headers.
             consumed_bytes += 1;
         }
         if consumed_bytes >= MAX_BAGGAGE_BYTES {
@@ -291,8 +276,6 @@ mod tests {
             "b_small=ok,trace_id=4bf92f3577b34da6a3ce929d0e0e4736"
         );
 
-        // Via public `Baggage::with` (capped at 64 stored entries), an oversized entry is skipped
-        // on encode while all 63 remaining valid keys are emitted.
         let mut public_many = Baggage::new().with("a_huge", &huge);
         for i in 0..(MAX_BAGGAGE_ENTRIES - 1) {
             public_many = public_many.with(format!("k{i:02}"), i);
@@ -304,8 +287,6 @@ mod tests {
         assert!(encoded_public.contains("k00=0"));
         assert!(encoded_public.contains("k62=62"));
 
-        // Direct check on `wire::encode`'s own 64-emitted-entry loop cap after skipping an earlier
-        // oversized entry.
         let mut owned_pairs = Vec::with_capacity(71);
         owned_pairs.push(("a_huge".to_owned(), huge));
         for i in 0..70usize {
@@ -322,8 +303,6 @@ mod tests {
         assert!(encoded_many.contains("k63=63"));
         assert!(!encoded_many.contains("k64=64"));
 
-        // An entry whose percent-encoded form exceeds MAX_BAGGAGE_BYTES is skipped even when its
-        // raw byte length is smaller than MAX_BAGGAGE_BYTES.
         let spaces = " ".repeat(4000);
         let baggage_percent = Baggage::new().with("a_spaces", &spaces).with("z_keep", "1");
         assert_eq!(
@@ -331,7 +310,6 @@ mod tests {
             Some("z_keep=1")
         );
 
-        // Single exact 8192-byte entry fits; 8193-byte entry alone yields None.
         let exact = Baggage::new().with("a", "x".repeat(MAX_BAGGAGE_BYTES - 2));
         assert_eq!(exact.encode_baggage().unwrap().len(), MAX_BAGGAGE_BYTES);
         let over = Baggage::new().with("a", "x".repeat(MAX_BAGGAGE_BYTES - 1));
@@ -340,8 +318,6 @@ mod tests {
 
     #[test]
     fn test_decode_enforces_byte_and_entry_budgets_per_member() {
-        // Oversized single header still decodes all valid members within the first 8192 bytes and
-        // ignores any member cut across the boundary without panicking on multi-byte UTF-8.
         let pad_ascii = "p".repeat(MAX_BAGGAGE_BYTES);
         let oversized = format!("tenant_id=acme,request_id=req-1,pad={pad_ascii},after=dropped");
         let decoded = Baggage::decode_baggage([oversized.as_str()]);
@@ -356,7 +332,6 @@ mod tests {
         assert_eq!(decoded_utf8.get("a"), Some("1"));
         assert_eq!(decoded_utf8.get("wide"), None);
 
-        // Exact 8192-byte prefix member is accepted while a trailing member past byte 8192 is not.
         let exact_val = "x".repeat(MAX_BAGGAGE_BYTES - "a=1,b=".len());
         let exact_header = format!("a=1,b={exact_val},c=3");
         let decoded_exact = Baggage::decode_baggage([exact_header.as_str()]);
@@ -364,8 +339,6 @@ mod tests {
         assert_eq!(decoded_exact.get("b"), Some(exact_val.as_str()));
         assert_eq!(decoded_exact.get("c"), None);
 
-        // Byte budget spans multiple header lines while still decoding complete prefix members of
-        // the second header.
         let h1 = format!("h1={}", "a".repeat(4093));
         assert_eq!(h1.len(), 4096);
         let h2 = format!("h2=ok,overflow={}", "b".repeat(5000));
@@ -374,9 +347,7 @@ mod tests {
         assert_eq!(multi.get("h2"), Some("ok"));
         assert_eq!(multi.get("overflow"), None);
 
-        // Multi-header decode charges 1 virtual comma byte between headers and bounds empty-header
-        // iterators cleanly.
-        let near_cap = format!("a={}", "x".repeat(MAX_BAGGAGE_BYTES - 5)); // 8189 bytes
+        let near_cap = format!("a={}", "x".repeat(MAX_BAGGAGE_BYTES - 5));
         assert_eq!(near_cap.len(), MAX_BAGGAGE_BYTES - 3);
         let over_by_one = Baggage::decode_baggage([near_cap.as_str(), "b=1"]);
         assert_eq!(
@@ -391,15 +362,12 @@ mod tests {
         let empty_iter = std::iter::repeat("");
         assert!(Baggage::decode_baggage(empty_iter).is_empty());
 
-        // Valid RFC 9110 keys longer than 64 bytes round-trip as long as they fit the 8 KiB budget.
         let long_key = "k".repeat(65);
         let long_bag = Baggage::new().with(long_key.clone(), "ok");
         let encoded_long = long_bag.encode_baggage().expect("65-byte key encodes");
         let decoded_long = Baggage::decode_baggage([encoded_long.as_str()]);
         assert_eq!(decoded_long.get(&long_key), Some("ok"));
 
-        // Entry cap limits distinct keys to 64 while still allowing last-entry-wins updates to
-        // existing keys.
         let mut members: Vec<String> = (0..70usize).map(|i| format!("k{i:02}={i}")).collect();
         members.push("k00=updated".to_owned());
         let capped = Baggage::decode_baggage([members.join(",").as_str()]);

@@ -1,31 +1,11 @@
-// Copyright 2026 andylokandy
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::wire;
 
-/// Maximum UTF-8 byte length stored inline inside [`SharedStr`] without heap allocation.
-///
-/// Chosen so `SharedStr` keeps the same size as a two-variant `Static` / `Shared` enum
-/// (`3 * size_of::<usize>()` bytes: 22 inline bytes on 64-bit targets, 10 on 32-bit).
 const INLINE_CAP: usize = 3 * size_of::<usize>() - 2;
 
-/// Stack-buffered formatting capacity before spilling to the heap when formatting `fmt::Display`
-/// values into [`SharedStr`].
 const STACK_FMT_CAP: usize = 256;
 
 type BaggageEntries = Arc<[(SharedStr, SharedStr)]>;
@@ -182,22 +162,6 @@ impl fmt::Write for StackFmt {
     }
 }
 
-/// Immutable W3C Baggage key-value map (`Map<Str, Str>`) with a streamlined W3C `baggage` HTTP
-/// header wire codec.
-///
-/// `Baggage` targets controlled internal trust boundaries rather than lossless relay of general
-/// third-party W3C Baggage headers:
-///
-/// - Entries are uniformly strings so cross-service correlation never suffers type drift, and keys
-///   carry no built-in scope filtering—trust boundaries decide what crosses the wire.
-/// - Distinct entries are capped at [`Baggage::MAX_ENTRIES`] (`64`), intentionally stricter than
-///   the W3C Baggage specification's 180-member recommendation, alongside the standard
-///   [`Baggage::MAX_BYTES`] (`8192`) wire byte budget.
-/// - Optional `;property` metadata is stripped on [`Baggage::decode_baggage`] and never emitted by
-///   [`Baggage::encode_baggage`] (best-effort lossy interop with general W3C Baggage peers).
-///
-/// Cloning is O(1) via an atomically reference-counted backing slice, with inline storage for short
-/// strings and static zero-allocation storage for borrowed `'static` keys.
 #[derive(Clone, Default)]
 pub struct Baggage {
     entries: Option<BaggageEntries>,
@@ -234,19 +198,12 @@ impl fmt::Debug for Baggage {
 }
 
 impl Baggage {
-    /// Standard W3C Baggage HTTP header name (`"baggage"`).
     pub const BAGGAGE_HEADER: &'static str = wire::BAGGAGE_HEADER;
 
-    /// Maximum distinct key-value entries retained in a [`Baggage`] map (`64`).
-    ///
-    /// Intentionally stricter than the W3C Baggage specification's 180-member recommendation to
-    /// bound per-event memory and correlation fan-out within controlled internal trust boundaries.
     pub const MAX_ENTRIES: usize = wire::MAX_BAGGAGE_ENTRIES;
 
-    /// Maximum total wire bytes accepted or emitted for W3C `baggage` headers (`8192`).
     pub const MAX_BYTES: usize = wire::MAX_BAGGAGE_BYTES;
 
-    /// Returns an empty baggage map with no entries.
     pub const fn new() -> Self {
         Self { entries: None }
     }
@@ -268,17 +225,14 @@ impl Baggage {
         self.entries.as_deref().unwrap_or(&[])
     }
 
-    /// Returns `true` if this baggage map contains no entries.
     pub fn is_empty(&self) -> bool {
         self.entries_slice().is_empty()
     }
 
-    /// Returns the number of entries in this baggage map.
     pub fn len(&self) -> usize {
         self.entries_slice().len()
     }
 
-    /// Looks up the string value bound to `key`.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.entries_slice()
             .iter()
@@ -286,20 +240,12 @@ impl Baggage {
             .map(|(_, value)| value.as_str())
     }
 
-    /// Iterates over all `(key, value)` entries in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.entries_slice()
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
     }
 
-    /// Returns a derived baggage map with one `(key, value)` entry added or updated.
-    ///
-    /// Accepts any [`fmt::Display`] value (`&str`, `String`, numbers, domain IDs) to avoid
-    /// repetitive `.to_string()` boilerplate at call sites. Empty keys are ignored. Distinct keys
-    /// are capped at [`Baggage::MAX_ENTRIES`] (`64`): once full, updating an existing key still
-    /// succeeds (last-write-wins) while new distinct keys are ignored without formatting their
-    /// values.
     pub fn with(&self, key: impl Into<Cow<'static, str>>, value: impl fmt::Display) -> Self {
         let key = key.into();
         if key.is_empty() {
@@ -340,13 +286,6 @@ impl Baggage {
         }
     }
 
-    /// Returns a derived baggage map with multiple `(key, value)` entries added or updated in a
-    /// single batched update (one slice allocation, last-write-wins, skipping empty keys).
-    ///
-    /// Distinct keys are capped at [`Baggage::MAX_ENTRIES`] (`64`): once full, updates to existing
-    /// keys still succeed while additional distinct keys are ignored without formatting their
-    /// values. Prefer this over chaining multiple [`Baggage::with`] calls when binding several keys
-    /// at once.
     pub fn with_many<K, V, I>(&self, kvs: I) -> Self
     where
         K: Into<Cow<'static, str>>,
@@ -396,11 +335,6 @@ impl Baggage {
         }
     }
 
-    /// Overlays entries from `overlay` onto `self` (last-write-wins) by cloning shared key and
-    /// value handles with zero per-entry `String` allocations.
-    ///
-    /// Distinct keys are capped at [`Baggage::MAX_ENTRIES`] (`64`): once full, updates to existing
-    /// keys still succeed while additional distinct keys from `overlay` are ignored.
     pub fn merge_from(&self, overlay: &Self) -> Self {
         let overlay_entries = overlay.entries_slice();
         if overlay_entries.is_empty() {
@@ -440,8 +374,6 @@ impl Baggage {
         }
     }
 
-    /// Returns a derived baggage map with `key` removed, or an unchanged clone reusing the backing
-    /// allocation when `key` is absent.
     pub fn without(&self, key: &str) -> Self {
         let existing = self.entries_slice();
         let Some(pos) = existing
@@ -463,23 +395,10 @@ impl Baggage {
         }
     }
 
-    /// Encodes this baggage map into a canonical single-line W3C `baggage` header value.
-    ///
-    /// Emits lexicographically sorted unique keys without `;property` metadata, skips invalid
-    /// RFC 9110 HTTP token keys and oversized entries that would exceed [`Baggage::MAX_BYTES`]
-    /// (`8192`), and caps output at [`Baggage::MAX_ENTRIES`] (`64`) entries (stricter than W3C's
-    /// 180-member recommendation).
     pub fn encode_baggage(&self) -> Option<String> {
         wire::encode(self)
     }
 
-    /// Decodes one or more W3C `baggage` HTTP header values into a [`Baggage`] map.
-    ///
-    /// Implements a streamlined W3C Baggage subset for best-effort lossy interoperability with
-    /// general W3C Baggage peers: strips optional `;property` metadata, resolves duplicates with
-    /// last-entry-wins precedence, skips malformed members (fail-open), and enforces
-    /// [`Baggage::MAX_ENTRIES`] (`64`, stricter than W3C's 180-member recommendation) and
-    /// [`Baggage::MAX_BYTES`] (`8192`) caps.
     pub fn decode_baggage<'a>(headers: impl IntoIterator<Item = &'a str>) -> Self {
         wire::decode(headers)
     }
@@ -622,14 +541,12 @@ mod tests {
             r#"{"tenant_id": "acme", "attempt": "3"}"#
         );
 
-        // Empty key is ignored without allocating a new backing slice.
         let same = one.with("", "ignored");
         assert!(Arc::ptr_eq(
             one.entries.as_ref().unwrap(),
             same.entries.as_ref().unwrap()
         ));
 
-        // Equality is order-independent and treats static and dynamic keys identically.
         let reversed = Baggage::new()
             .with(String::from("attempt"), 3u32)
             .with(String::from("tenant_id"), "acme");
@@ -638,7 +555,6 @@ mod tests {
         assert_ne!(one, one.with("extra", "1"));
         assert_ne!(one, Baggage::new().with("tenant_id", "acme"));
 
-        // Static and dynamic keys deduplicate identically on overwrite.
         let dynamic_then_static = Baggage::new()
             .with(String::from("tenant_id"), "old")
             .with("tenant_id", "new");
@@ -681,7 +597,6 @@ mod tests {
             unchanged_empty.entries.as_ref().unwrap()
         ));
 
-        // `merge_from` overlays entries last-write-wins while preserving base order.
         let base = Baggage::new()
             .with("tenant_id", "acme")
             .with("service", "forged");
@@ -698,8 +613,6 @@ mod tests {
             ]
         );
 
-        // Merging with empty base, empty overlay, or self reuses the backing Arc without
-        // allocating.
         let merged_empty_overlay = base.merge_from(&Baggage::new());
         assert!(Arc::ptr_eq(
             base.entries.as_ref().unwrap(),
@@ -785,12 +698,8 @@ mod tests {
         assert_eq!(via_with_many.get("k64"), None);
         assert_eq!(via_with_many.get("k80"), None);
         assert_eq!(via_with_many, via_with);
-        // Only the 64 admitted keys + 2 updates to admitted keys format their values; the 17
-        // rejected 65th+ keys do not allocate value strings.
         assert_eq!(formatted.get(), wire::MAX_BAGGAGE_ENTRIES + 2);
 
-        // When already at capacity and all incoming items are empty or rejected new keys,
-        // `with_many` neither formats values nor reallocates the backing slice.
         let before = formatted.get();
         let unchanged_at_cap = via_with_many.with_many([
             (
@@ -849,7 +758,6 @@ mod tests {
 
         let merged = base.merge_from(&overlay);
         assert_eq!(merged.len(), wire::MAX_BAGGAGE_ENTRIES);
-        // `k00` appears last in `overlay` (after the 64-entry cap is hit) and still updates.
         assert_eq!(merged.get("k00"), Some("overlay-0"));
         for idx in 1..30usize {
             let expected = format!("base-{idx}");
@@ -958,8 +866,6 @@ mod tests {
         let decoded: Baggage = serde_json::from_value(json).unwrap();
         assert_eq!(decoded, baggage);
 
-        // Deserialization preserves insertion order, skips empty keys, and resolves duplicates
-        // last-write-wins.
         let ordered: Baggage =
             serde_json::from_str(r#"{"z":"1","":"skip","a":"2","z":"3"}"#).unwrap();
         assert_eq!(
@@ -968,11 +874,8 @@ mod tests {
         );
 
         assert!(serde_json::from_str::<Baggage>("[1, 2, 3]").is_err());
-        // Empty keys and keys rejected past the 64-entry cap still validate string value types.
         assert!(serde_json::from_str::<Baggage>(r#"{"":123}"#).is_err());
 
-        // Deserialization enforces the 64-entry cap while allowing last-write-wins updates to
-        // already-admitted keys.
         let mut fields = Vec::new();
         for idx in 0..80 {
             fields.push(format!("\"k{idx:02}\":\"v{idx}\""));
@@ -1059,7 +962,6 @@ mod tests {
         assert!(matches!(slice[6].1, SharedStr::Shared(_)));
         assert!(matches!(slice[7].1, SharedStr::Shared(_)));
 
-        // `with` skips formatting values for empty keys and rejected 65th+ keys without allocating.
         let formatted = Cell::new(0usize);
         struct CountedDisplay<'a>(&'a Cell<usize>);
         impl fmt::Display for CountedDisplay<'_> {

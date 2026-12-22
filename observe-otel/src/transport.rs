@@ -1,17 +1,3 @@
-// Copyright 2026 andylokandy
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 use std::io::Write as _;
 use std::time::Duration;
 
@@ -145,8 +131,6 @@ fn compute_retry_delay(
         ^ (attempt as u64)
         ^ (Timestamp::now().as_nanosecond() as u64);
     let jitter_ms = jitter_seed % jitter_bound;
-    // Subtract jitter when `base_ms` hits `MAX_RETRY_BACKOFF` so capped retries remain dispersed
-    // across `[75%..100%]` of the ceiling rather than collapsing onto a deterministic spike.
     let total_ms = if base_ms.saturating_add(jitter_ms) > cap_ms {
         cap_ms.saturating_sub(jitter_ms)
     } else {
@@ -261,8 +245,6 @@ async fn send_attempt(
                 });
             }
             Err(_) => {
-                // Once response headers are received, preserve permanent status classification
-                // (for example HTTP 400) even when the response body stalls past the deadline.
                 let reason = format!(
                     "timed out reading OTLP response body ({status}) after {timeout_label:?}"
                 );
@@ -425,8 +407,6 @@ pub(crate) async fn send_batch(
         Err(None) => return SendOutcome::ShutdownCancelled(None),
     };
 
-    // Re-sample the absolute shutdown deadline AFTER payload compression so compression time
-    // counts against `shutdown_drain_timeout` and never starts a request past the deadline.
     let shutdown_timeout = match remaining_shutdown_budget() {
         Some(rem) if rem.is_zero() => return SendOutcome::ShutdownCancelled(None),
         Some(rem) => Some(rem.min(endpoint.request_timeout)),
@@ -441,10 +421,6 @@ pub(crate) async fn send_batch(
     if let Some(encoding) = content_encoding {
         builder = builder.header(CONTENT_ENCODING_HEADER, encoding);
     }
-    // Never install a per-request `reqwest` timeout on a custom `Client` unless the caller
-    // explicitly configured `request_timeout` (calling `RequestBuilder::timeout` replaces any
-    // shorter timeout configured on the custom `Client`); enforce shutdown and fallback deadlines
-    // externally via `tokio::time::timeout_at` instead.
     if endpoint.apply_builder_timeout {
         builder = builder.timeout(shutdown_timeout.unwrap_or(endpoint.request_timeout));
     }

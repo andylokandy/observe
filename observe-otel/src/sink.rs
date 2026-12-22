@@ -1,17 +1,3 @@
-// Copyright 2026 andylokandy
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
 use std::fmt;
 use std::future::Future as _;
 use std::io::Write;
@@ -510,8 +496,6 @@ impl OtlpSink {
             worker_done_tx,
         });
 
-        // Construct `WorkerDoneGuard` BEFORE spawning so dropping or cancelling the runtime prior
-        // to the worker task's first poll still marks the worker done and abandons queued events.
         let done_guard = WorkerDoneGuard(inner.clone());
         let join_handle = handle.spawn(Context::default().bind(worker_loop(
             inner.clone(),
@@ -587,9 +571,6 @@ impl Sink for OtlpSink {
             return;
         }
 
-        // Capture borrowed fields into a pooled single-allocation binary frame on the foreground
-        // thread, deferring OTLP attribute projection, Protobuf encoding, and gzip compression to
-        // the background worker.
         let res_len = resource_len(event.resource, &inner.default_resource_attrs);
         let mut frame = inner.buffer_pool.checkout();
         if let Err(error) = capture_event_frame(
@@ -609,8 +590,6 @@ impl Sink for OtlpSink {
             ));
             return;
         }
-        // Avoid pinning an oversized recycled buffer for a small queued event, and account for the
-        // actual retained `Vec` capacity in the queue byte budget.
         if frame.capacity() > frame.len().saturating_mul(2).max(POOL_INIT_CAP) {
             frame.shrink_to(frame.len().max(POOL_INIT_CAP));
         }
@@ -768,8 +747,6 @@ async fn worker_loop(
         for err_msg in inner.take_fg_errors() {
             report_error_async(&inner, err_msg, &mut shutdown_rx).await;
         }
-        // Drain flush commands BEFORE snapshotting `front_seq` so a concurrent `emit()` +
-        // `flush()` can never be resolved against a stale empty queue.
         drain_flush_commands(&mut cmd_rx, &mut pending_flushes);
         let (front_seq, batch_notified, abandoned) = {
             let state = inner.lock_queue();
@@ -1395,7 +1372,7 @@ mod tests {
 
         assert!(sink.flush().await);
         sink.shutdown().await;
-        sink.shutdown().await; // idempotent
+        sink.shutdown().await;
         server.join().unwrap();
 
         assert_eq!(
